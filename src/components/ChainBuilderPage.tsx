@@ -1,0 +1,758 @@
+import { useState } from 'react';
+import {
+  AlertTriangle,
+  ArrowDown,
+  ArrowUp,
+  CheckCircle2,
+  Copy,
+  Plus,
+  Trash2,
+  Zap,
+} from 'lucide-react';
+import { ChainHop, HopRole, ProxyChain, ProxyNode, RouteRule } from '../types/proxy';
+import { ENCRYPTION_LABELS, PROTOCOL_LABELS, ROLE_LABELS, formatLatency } from '../utils/format';
+
+interface ChainBuilderPageProps {
+  chains: ProxyChain[];
+  activeChainId: string;
+  onSelectChain: (id: string) => void;
+  nodes: ProxyNode[];
+  rules: RouteRule[];
+  onUpdateChain: (updated: ProxyChain) => void;
+  onCreateChain: () => void;
+  onDuplicateChain: (id: string) => void;
+  onDeleteChain: (id: string) => void;
+  onToggleFault: (nodeId: string) => void;
+  onAddRule: (rule: Omit<RouteRule, 'id'>) => void;
+  onToggleRule: (ruleId: string) => void;
+  onDeleteRule: (ruleId: string) => void;
+}
+
+export function ChainBuilderPage({
+  chains,
+  activeChainId,
+  onSelectChain,
+  nodes,
+  rules,
+  onUpdateChain,
+  onCreateChain,
+  onDuplicateChain,
+  onDeleteChain,
+  onToggleFault,
+  onAddRule,
+  onToggleRule,
+  onDeleteRule,
+}: ChainBuilderPageProps) {
+  const [editingChainId, setEditingChainId] = useState(activeChainId);
+  const [newRuleName, setNewRuleName] = useState('');
+  const [newRuleType, setNewRuleType] = useState<RouteRule['matchType']>('domain_suffix');
+  const [newRulePattern, setNewRulePattern] = useState('');
+  const [newRuleAction, setNewRuleAction] = useState<RouteRule['action']>('chain');
+  const [newRuleTarget, setNewRuleTarget] = useState(activeChainId);
+
+  const chain = chains.find((c) => c.id === editingChainId) || chains[0];
+  const nodeMap = new Map(nodes.map((n) => [n.id, n]));
+
+  // Validate chain integrity
+  const warnings: string[] = [];
+  const seenIds = new Set<string>();
+  let totalEstLatency = 0;
+
+  chain.hops.forEach((h, i) => {
+    const n = nodeMap.get(h.activeNodeId) || nodeMap.get(h.nodeId);
+    if (!n) {
+      warnings.push(`跳点 0${i + 1} 绑定的节点已不存在`);
+      return;
+    }
+    if (seenIds.has(h.nodeId)) {
+      warnings.push(`检测到重复节点「${n.name}」，可能形成代理环路`);
+    }
+    seenIds.add(h.nodeId);
+    if (!n.udpSupported && i === chain.hops.length - 1) {
+      warnings.push(`出口节点「${n.name}」不支持 UDP 转发，QUIC/DNS 请求可能降级`);
+    }
+    if (n.latencyMs !== null) totalEstLatency += n.latencyMs;
+    if (i > 0 && h.backupNodeIds.length === 0) {
+      warnings.push(`跳点 0${i + 1} 未配置备用节点，故障时无法自动切换`);
+    }
+  });
+  if (totalEstLatency > 260) {
+    warnings.push(`链路预估总延迟 ${totalEstLatency}ms 偏高，建议精简中继跳数`);
+  }
+
+  const updateHops = (nextHops: ChainHop[]) => {
+    onUpdateChain({
+      ...chain,
+      hops: nextHops,
+      updatedAt: new Date().toISOString().slice(0, 16).replace('T', ' '),
+    });
+  };
+
+  const handleMoveHop = (index: number, delta: -1 | 1) => {
+    const target = index + delta;
+    if (target < 0 || target >= chain.hops.length) return;
+    const next = [...chain.hops];
+    const [item] = next.splice(index, 1);
+    next.splice(target, 0, item);
+    updateHops(next);
+  };
+
+  const handleAddHop = () => {
+    const fallbackNode = nodes.find((n) => !seenIds.has(n.id)) || nodes[0];
+    if (!fallbackNode) return;
+    const newHop: ChainHop = {
+      id: `hop-${crypto.randomUUID().slice(0, 6)}`,
+      role: chain.hops.length === 0 ? 'entry' : 'relay',
+      nodeId: fallbackNode.id,
+      activeNodeId: fallbackNode.id,
+      backupNodeIds: [],
+      paddingEnabled: true,
+      multiplex: fallbackNode.muxEnabled,
+    };
+    updateHops([...chain.hops, newHop]);
+  };
+
+  const handleToggleBackup = (hopId: string, candidateId: string) => {
+    updateHops(
+      chain.hops.map((h) => {
+        if (h.id !== hopId) return h;
+        const exists = h.backupNodeIds.includes(candidateId);
+        return {
+          ...h,
+          backupNodeIds: exists
+            ? h.backupNodeIds.filter((id) => id !== candidateId)
+            : [...h.backupNodeIds, candidateId],
+        };
+      }),
+    );
+  };
+
+  const handleSubmitRule = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!newRulePattern.trim()) return;
+    onAddRule({
+      name: newRuleName.trim() || `${newRuleType}: ${newRulePattern.trim().slice(0, 18)}`,
+      matchType: newRuleType,
+      pattern: newRulePattern.trim(),
+      action: newRuleAction,
+      targetChainId: newRuleAction === 'chain' ? newRuleTarget : undefined,
+      enabled: true,
+    });
+    setNewRuleName('');
+    setNewRulePattern('');
+  };
+
+  return (
+    <div className="space-y-6">
+      {/* Chain selector & CRUD bar */}
+      <div className="flex flex-wrap items-center justify-between gap-4">
+        <div className="flex items-center gap-1.5 flex-wrap">
+          {chains.map((c) => {
+            const selected = c.id === chain.id;
+            return (
+              <button
+                key={c.id}
+                type="button"
+                onClick={() => setEditingChainId(c.id)}
+                className={`px-3 py-1.5 rounded-lg text-xs font-medium transition-colors whitespace-nowrap border ${
+                  selected
+                    ? 'bg-blue-600/10 border-blue-500/50 text-blue-600 dark:bg-blue-500/15 dark:text-blue-400'
+                    : 'bg-white dark:bg-[#111827] border-slate-200 dark:border-slate-800 text-slate-600 dark:text-slate-300 hover:border-slate-300 dark:hover:border-slate-700'
+                }`}
+              >
+                {c.name}
+                {c.id === activeChainId ? ' · 使用中' : ''}
+              </button>
+            );
+          })}
+          <button
+            type="button"
+            onClick={onCreateChain}
+            className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg text-xs font-medium text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white border border-dashed border-slate-300 dark:border-slate-700 whitespace-nowrap"
+          >
+            <Plus className="w-3.5 h-3.5" />
+            <span>新建链路</span>
+          </button>
+        </div>
+
+        <div className="flex items-center gap-2 shrink-0">
+          {chain.id !== activeChainId && (
+            <button
+              type="button"
+              onClick={() => onSelectChain(chain.id)}
+              className="px-3 py-1.5 rounded-lg text-xs font-medium bg-blue-600 hover:bg-blue-700 text-white whitespace-nowrap"
+            >
+              设为当前主链
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={() => onDuplicateChain(chain.id)}
+            className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg text-xs font-medium border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 bg-white dark:bg-[#111827] hover:bg-slate-50 dark:hover:bg-slate-800 whitespace-nowrap"
+          >
+            <Copy className="w-3.5 h-3.5" />
+            <span>复制</span>
+          </button>
+          {chains.length > 1 && (
+            <button
+              type="button"
+              onClick={() => {
+                const remaining = chains.find((c) => c.id !== chain.id);
+                onDeleteChain(chain.id);
+                if (remaining) setEditingChainId(remaining.id);
+              }}
+              className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg text-xs font-medium text-red-600 dark:text-red-400 border border-red-200 dark:border-red-900/50 hover:bg-red-50 dark:hover:bg-red-500/10 whitespace-nowrap"
+            >
+              <Trash2 className="w-3.5 h-3.5" />
+              <span>删除</span>
+            </button>
+          )}
+        </div>
+      </div>
+
+      <div className="grid grid-cols-1 xl:grid-cols-12 gap-5 items-start">
+        {/* Left: Multi-hop sequence builder */}
+        <section className="xl:col-span-8 rounded-xl bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 p-5 space-y-5">
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+            <div>
+              <label className="block text-xs font-medium text-slate-500 dark:text-slate-400 mb-1.5">
+                链路名称
+              </label>
+              <input
+                type="text"
+                value={chain.name}
+                onChange={(e) => onUpdateChain({ ...chain, name: e.target.value })}
+                className="w-full px-3 py-2 text-sm rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-[#0B0F17] text-slate-900 dark:text-slate-100"
+              />
+            </div>
+            <div>
+              <label className="block text-xs font-medium text-slate-500 dark:text-slate-400 mb-1.5">
+                用途说明
+              </label>
+              <input
+                type="text"
+                value={chain.description}
+                onChange={(e) => onUpdateChain({ ...chain, description: e.target.value })}
+                className="w-full px-3 py-2 text-sm rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-[#0B0F17] text-slate-900 dark:text-slate-100"
+              />
+            </div>
+          </div>
+
+          {/* Integrity Validation Strip */}
+          {warnings.length > 0 ? (
+            <div className="rounded-lg bg-amber-500/8 border border-amber-500/25 px-4 py-3 space-y-1">
+              <div className="flex items-center gap-1.5 text-xs font-medium text-amber-700 dark:text-amber-400">
+                <AlertTriangle className="w-3.5 h-3.5" />
+                <span>路由体检提示（{warnings.length} 项）</span>
+              </div>
+              {warnings.map((w, idx) => (
+                <div key={idx} className="text-xs text-amber-800/90 dark:text-amber-300/90 pl-5">
+                  {w}
+                </div>
+              ))}
+            </div>
+          ) : (
+            <div className="flex items-center justify-between text-xs text-emerald-600 dark:text-emerald-400 px-1">
+              <span className="inline-flex items-center gap-1.5">
+                <CheckCircle2 className="w-3.5 h-3.5" />
+                链路拓扑校验通过，无环路与协议冲突
+              </span>
+              <span className="font-mono tabular-nums">预估端到端延迟 {totalEstLatency} ms</span>
+            </div>
+          )}
+
+          {/* Hops List */}
+          <div className="space-y-3">
+            {chain.hops.map((hop, idx) => {
+              const activeNode = nodeMap.get(hop.activeNodeId) || nodeMap.get(hop.nodeId);
+              const backupCandidates = nodes.filter((n) => n.id !== hop.nodeId);
+
+              return (
+                <div
+                  key={hop.id}
+                  className="rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-[#0D121D] p-4 space-y-3"
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-2.5 text-xs">
+                      <span className="font-mono font-semibold text-slate-900 dark:text-slate-100">
+                        跳点 0{idx + 1}
+                      </span>
+                      <span aria-hidden="true" className="text-slate-400">·</span>
+                      <span className="text-slate-500 dark:text-slate-400">
+                        {idx === 0 ? '直连本地客户端' : `detour 前置 → 跳点 0${idx}`}
+                      </span>
+                      {hop.activeNodeId !== hop.nodeId && (
+                        <>
+                          <span aria-hidden="true" className="text-slate-400">·</span>
+                          <span className="text-amber-600 dark:text-amber-400">
+                            当前已由备用节点接管
+                          </span>
+                        </>
+                      )}
+                    </div>
+
+                    <div className="flex items-center gap-1">
+                      <button
+                        type="button"
+                        onClick={() => handleMoveHop(idx, -1)}
+                        disabled={idx === 0}
+                        title="上移跳点"
+                        className="p-1.5 rounded text-slate-500 hover:text-slate-900 dark:hover:text-slate-100 disabled:opacity-30"
+                      >
+                        <ArrowUp className="w-3.5 h-3.5" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleMoveHop(idx, 1)}
+                        disabled={idx === chain.hops.length - 1}
+                        title="下移跳点"
+                        className="p-1.5 rounded text-slate-500 hover:text-slate-900 dark:hover:text-slate-100 disabled:opacity-30"
+                      >
+                        <ArrowDown className="w-3.5 h-3.5" />
+                      </button>
+                      {activeNode && (
+                        <button
+                          type="button"
+                          onClick={() => onToggleFault(activeNode.id)}
+                          title={activeNode.simulatedFault ? '恢复节点' : '模拟故障'}
+                          className={`inline-flex items-center gap-1 px-2 py-1 rounded text-[11px] font-medium ml-1 ${
+                            activeNode.simulatedFault
+                              ? 'bg-emerald-600 text-white'
+                              : 'text-red-600 dark:text-red-400 hover:bg-red-500/10'
+                          }`}
+                        >
+                          <Zap className="w-3 h-3" />
+                          <span>{activeNode.simulatedFault ? '恢复' : '模拟断线'}</span>
+                        </button>
+                      )}
+                      {chain.hops.length > 1 && (
+                        <button
+                          type="button"
+                          onClick={() => updateHops(chain.hops.filter((h) => h.id !== hop.id))}
+                          title="移除跳点"
+                          className="p-1.5 rounded text-slate-400 hover:text-red-500 ml-1"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      )}
+                    </div>
+                  </div>
+
+                  <div className="grid grid-cols-1 md:grid-cols-12 gap-3">
+                    <div className="md:col-span-3">
+                      <label className="block text-[11px] text-slate-500 dark:text-slate-400 mb-1">
+                        跳点角色
+                      </label>
+                      <select
+                        value={hop.role}
+                        onChange={(e) =>
+                          updateHops(
+                            chain.hops.map((h) =>
+                              h.id === hop.id ? { ...h, role: e.target.value as HopRole } : h,
+                            ),
+                          )
+                        }
+                        className="w-full px-2.5 py-2 text-xs rounded-md border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#141B29] text-slate-900 dark:text-slate-100"
+                      >
+                        <option value="entry">{ROLE_LABELS.entry}</option>
+                        <option value="relay">{ROLE_LABELS.relay}</option>
+                        <option value="exit">{ROLE_LABELS.exit}</option>
+                      </select>
+                    </div>
+
+                    <div className="md:col-span-6">
+                      <label className="block text-[11px] text-slate-500 dark:text-slate-400 mb-1">
+                        主用节点
+                      </label>
+                      <select
+                        value={hop.nodeId}
+                        onChange={(e) =>
+                          updateHops(
+                            chain.hops.map((h) =>
+                              h.id === hop.id
+                                ? {
+                                    ...h,
+                                    nodeId: e.target.value,
+                                    activeNodeId: e.target.value,
+                                    backupNodeIds: h.backupNodeIds.filter(
+                                      (id) => id !== e.target.value,
+                                    ),
+                                  }
+                                : h,
+                            ),
+                          )
+                        }
+                        className="w-full px-2.5 py-2 text-xs rounded-md border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#141B29] text-slate-900 dark:text-slate-100"
+                      >
+                        {nodes.map((n) => (
+                          <option key={n.id} value={n.id}>
+                            {n.name} ({PROTOCOL_LABELS[n.protocol]} · {formatLatency(n.latencyMs)})
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+
+                    <div className="md:col-span-3 flex items-end gap-4 pb-2 text-xs text-slate-600 dark:text-slate-300">
+                      <label className="inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap">
+                        <input
+                          type="checkbox"
+                          checked={hop.multiplex}
+                          onChange={(e) =>
+                            updateHops(
+                              chain.hops.map((h) =>
+                                h.id === hop.id ? { ...h, multiplex: e.target.checked } : h,
+                              ),
+                            )
+                          }
+                          className="rounded border-slate-300 dark:border-slate-600 accent-blue-600"
+                        />
+                        <span>Mux 复用</span>
+                      </label>
+                      <label className="inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap">
+                        <input
+                          type="checkbox"
+                          checked={hop.paddingEnabled}
+                          onChange={(e) =>
+                            updateHops(
+                              chain.hops.map((h) =>
+                                h.id === hop.id ? { ...h, paddingEnabled: e.target.checked } : h,
+                              ),
+                            )
+                          }
+                          className="rounded border-slate-300 dark:border-slate-600 accent-blue-600"
+                        />
+                        <span>填充混淆</span>
+                      </label>
+                    </div>
+                  </div>
+
+                  {activeNode && (
+                    <div className="text-[11px] text-slate-500 dark:text-slate-400 font-mono">
+                      加密层: {ENCRYPTION_LABELS[activeNode.encryption]} · 传输: {activeNode.transport.toUpperCase()} · UDP: {activeNode.udpSupported ? '支持' : '关闭'}
+                    </div>
+                  )}
+
+                  {/* Backup node pool for automatic failover */}
+                  <div className="pt-2 border-t border-slate-200/70 dark:border-slate-800/80">
+                    <div className="text-[11px] text-slate-500 dark:text-slate-400 mb-2">
+                      故障转移备用节点（当前跳点超时后自动接管）
+                    </div>
+                    <div className="flex flex-wrap gap-2">
+                      {backupCandidates.slice(0, 6).map((candidate) => {
+                        const checked = hop.backupNodeIds.includes(candidate.id);
+                        return (
+                          <button
+                            key={candidate.id}
+                            type="button"
+                            onClick={() => handleToggleBackup(hop.id, candidate.id)}
+                            className={`px-2.5 py-1 rounded text-[11px] border transition-colors whitespace-nowrap ${
+                              checked
+                                ? 'bg-blue-600/10 border-blue-500/40 text-blue-600 dark:bg-blue-500/15 dark:text-blue-400'
+                                : 'border-slate-200 dark:border-slate-700/80 text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-200'
+                            }`}
+                          >
+                            {candidate.name}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+
+          <button
+            type="button"
+            onClick={handleAddHop}
+            className="w-full py-2.5 rounded-lg border border-dashed border-slate-300 dark:border-slate-700 text-xs font-medium text-slate-600 dark:text-slate-300 hover:border-blue-500 hover:text-blue-600 dark:hover:text-blue-400 transition-colors flex items-center justify-center gap-1.5"
+          >
+            <Plus className="w-4 h-4" />
+            <span>追加下一级跳点</span>
+          </button>
+        </section>
+
+        {/* Right: Failover Policy Editor */}
+        <section className="xl:col-span-4 rounded-xl bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 p-5 space-y-4">
+          <div className="flex items-center justify-between">
+            <div>
+              <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                自动故障转移策略
+              </h3>
+              <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
+                与导出 Rust `chain_monitor.rs` 参数实时同步
+              </p>
+            </div>
+            <label className="relative inline-flex items-center cursor-pointer shrink-0">
+              <input
+                type="checkbox"
+                checked={chain.failover.enabled}
+                onChange={(e) =>
+                  onUpdateChain({
+                    ...chain,
+                    failover: { ...chain.failover, enabled: e.target.checked },
+                  })
+                }
+                className="sr-only peer"
+              />
+              <div className="w-9 h-5 bg-slate-300 dark:bg-slate-700 rounded-full peer peer-checked:bg-blue-600 transition-colors after:content-[''] after:absolute after:top-0.5 after:left-0.5 after:bg-white after:rounded-full after:h-4 after:w-4 after:transition-transform peer-checked:after:translate-x-4" />
+            </label>
+          </div>
+
+          <div className="space-y-3.5 pt-2">
+            <div>
+              <div className="flex justify-between text-xs mb-1">
+                <span className="text-slate-600 dark:text-slate-300">前置探测间隔</span>
+                <span className="font-mono tabular-nums text-slate-900 dark:text-slate-100">
+                  {chain.failover.probeIntervalSec} 秒
+                </span>
+              </div>
+              <input
+                type="range"
+                min={2}
+                max={30}
+                value={chain.failover.probeIntervalSec}
+                onChange={(e) =>
+                  onUpdateChain({
+                    ...chain,
+                    failover: {
+                      ...chain.failover,
+                      probeIntervalSec: Number(e.target.value),
+                    },
+                  })
+                }
+                className="w-full accent-blue-600"
+              />
+            </div>
+
+            <div>
+              <div className="flex justify-between text-xs mb-1">
+                <span className="text-slate-600 dark:text-slate-300">单次超时阈值</span>
+                <span className="font-mono tabular-nums text-slate-900 dark:text-slate-100">
+                  {chain.failover.timeoutMs} ms
+                </span>
+              </div>
+              <input
+                type="range"
+                min={300}
+                max={3000}
+                step={50}
+                value={chain.failover.timeoutMs}
+                onChange={(e) =>
+                  onUpdateChain({
+                    ...chain,
+                    failover: { ...chain.failover, timeoutMs: Number(e.target.value) },
+                  })
+                }
+                className="w-full accent-blue-600"
+              />
+            </div>
+
+            <div>
+              <div className="flex justify-between text-xs mb-1">
+                <span className="text-slate-600 dark:text-slate-300">连续失败触发切换</span>
+                <span className="font-mono tabular-nums text-slate-900 dark:text-slate-100">
+                  {chain.failover.failureThreshold} 次
+                </span>
+              </div>
+              <input
+                type="range"
+                min={1}
+                max={5}
+                value={chain.failover.failureThreshold}
+                onChange={(e) =>
+                  onUpdateChain({
+                    ...chain,
+                    failover: {
+                      ...chain.failover,
+                      failureThreshold: Number(e.target.value),
+                    },
+                  })
+                }
+                className="w-full accent-blue-600"
+              />
+            </div>
+
+            <div>
+              <div className="flex justify-between text-xs mb-1">
+                <span className="text-slate-600 dark:text-slate-300">切换冷却保护</span>
+                <span className="font-mono tabular-nums text-slate-900 dark:text-slate-100">
+                  {chain.failover.cooldownSec} 秒
+                </span>
+              </div>
+              <input
+                type="range"
+                min={5}
+                max={60}
+                step={5}
+                value={chain.failover.cooldownSec}
+                onChange={(e) =>
+                  onUpdateChain({
+                    ...chain,
+                    failover: { ...chain.failover, cooldownSec: Number(e.target.value) },
+                  })
+                }
+                className="w-full accent-blue-600"
+              />
+            </div>
+
+            <label className="flex items-center justify-between pt-2 border-t border-slate-100 dark:border-slate-800 text-xs text-slate-600 dark:text-slate-300 cursor-pointer">
+              <span>优先选择低抖动备用节点</span>
+              <input
+                type="checkbox"
+                checked={chain.failover.preferLowJitter}
+                onChange={(e) =>
+                  onUpdateChain({
+                    ...chain,
+                    failover: { ...chain.failover, preferLowJitter: e.target.checked },
+                  })
+                }
+                className="accent-blue-600"
+              />
+            </label>
+          </div>
+        </section>
+      </div>
+
+      {/* Split Routing Rules */}
+      <section className="rounded-xl bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 p-5 space-y-4">
+        <div>
+          <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+            分流路由规则
+          </h3>
+          <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
+            按域名、GeoSite、GeoIP 或进程将流量引导至指定代理链、直连或拦截。
+          </p>
+        </div>
+
+        <form onSubmit={handleSubmitRule} className="grid grid-cols-1 md:grid-cols-12 gap-2.5">
+          <input
+            type="text"
+            placeholder="规则备注（可选）"
+            value={newRuleName}
+            onChange={(e) => setNewRuleName(e.target.value)}
+            className="md:col-span-2 px-3 py-2 text-xs rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-[#0B0F17] text-slate-900 dark:text-slate-100"
+          />
+          <select
+            value={newRuleType}
+            onChange={(e) => setNewRuleType(e.target.value as RouteRule['matchType'])}
+            className="md:col-span-2 px-3 py-2 text-xs rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-[#0B0F17] text-slate-900 dark:text-slate-100"
+          >
+            <option value="domain_suffix">域名后缀</option>
+            <option value="geosite">GeoSite</option>
+            <option value="geoip">GeoIP</option>
+            <option value="ip_cidr">IP CIDR</option>
+            <option value="process_name">进程名</option>
+          </select>
+          <input
+            type="text"
+            placeholder="匹配值，逗号分隔（如 openai.com, claude.ai）"
+            value={newRulePattern}
+            onChange={(e) => setNewRulePattern(e.target.value)}
+            className="md:col-span-3 px-3 py-2 text-xs font-mono rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-[#0B0F17] text-slate-900 dark:text-slate-100"
+          />
+          <select
+            value={newRuleAction}
+            onChange={(e) => setNewRuleAction(e.target.value as RouteRule['action'])}
+            className="md:col-span-2 px-3 py-2 text-xs rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-[#0B0F17] text-slate-900 dark:text-slate-100"
+          >
+            <option value="chain">指定代理链</option>
+            <option value="direct">直连</option>
+            <option value="block">拦截</option>
+          </select>
+          {newRuleAction === 'chain' ? (
+            <select
+              value={newRuleTarget}
+              onChange={(e) => setNewRuleTarget(e.target.value)}
+              className="md:col-span-2 px-3 py-2 text-xs rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-[#0B0F17] text-slate-900 dark:text-slate-100"
+            >
+              {chains.map((c) => (
+                <option key={c.id} value={c.id}>
+                  {c.name}
+                </option>
+              ))}
+            </select>
+          ) : (
+            <div className="md:col-span-2 flex items-center text-xs text-slate-400 px-2">
+              无需选择出口链
+            </div>
+          )}
+          <button
+            type="submit"
+            className="md:col-span-1 px-3 py-2 text-xs font-medium rounded-lg bg-blue-600 hover:bg-blue-700 text-white whitespace-nowrap"
+          >
+            添加
+          </button>
+        </form>
+
+        <div className="overflow-x-auto">
+          <table className="w-full text-left border-collapse">
+            <thead>
+              <tr className="border-b border-slate-200 dark:border-slate-800 text-[11px] font-medium text-slate-500 dark:text-slate-400">
+                <th className="py-2 pr-3">启用</th>
+                <th className="py-2 pr-3">规则名称</th>
+                <th className="py-2 pr-3">匹配类型</th>
+                <th className="py-2 pr-3">匹配内容</th>
+                <th className="py-2 pr-3">动作</th>
+                <th className="py-2 text-right">操作</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-slate-100 dark:divide-slate-800/70 text-xs">
+              {rules.map((rule) => {
+                const targetChain = chains.find((c) => c.id === rule.targetChainId);
+                return (
+                  <tr key={rule.id} className="hover:bg-slate-50 dark:hover:bg-slate-800/40">
+                    <td className="py-2.5 pr-3">
+                      <input
+                        type="checkbox"
+                        checked={rule.enabled}
+                        onChange={() => onToggleRule(rule.id)}
+                        className="accent-blue-600 cursor-pointer"
+                      />
+                    </td>
+                    <td className="py-2.5 pr-3 font-medium text-slate-900 dark:text-slate-100 whitespace-nowrap">
+                      {rule.name}
+                    </td>
+                    <td className="py-2.5 pr-3 font-mono text-[11px] text-slate-500 dark:text-slate-400 whitespace-nowrap">
+                      {rule.matchType}
+                    </td>
+                    <td className="py-2.5 pr-3 font-mono text-[11px] text-slate-700 dark:text-slate-300">
+                      {rule.pattern}
+                    </td>
+                    <td className="py-2.5 pr-3 whitespace-nowrap">
+                      <span
+                        className={
+                          rule.action === 'direct'
+                            ? 'text-emerald-600 dark:text-emerald-400'
+                            : rule.action === 'block'
+                              ? 'text-red-600 dark:text-red-400'
+                              : 'text-blue-600 dark:text-blue-400'
+                        }
+                      >
+                        {rule.action === 'direct'
+                          ? '直连'
+                          : rule.action === 'block'
+                            ? '拦截'
+                            : targetChain?.name || '主链'}
+                      </span>
+                    </td>
+                    <td className="py-2.5 text-right">
+                      <button
+                        type="button"
+                        onClick={() => onDeleteRule(rule.id)}
+                        className="p-1 text-slate-400 hover:text-red-500"
+                        title="删除规则"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                    </td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+        </div>
+      </section>
+    </div>
+  );
+}

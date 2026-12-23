@@ -1,0 +1,6 @@
+{
+  "name": "RelayBox",
+  "description": "面向 Windows 与 macOS 的多级链式代理控制台，支持 sing-box detour 路由编排、实时前置状态监测、自动故障转移、订阅一键导入与 Rust/Tauri 核心配置导出。",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

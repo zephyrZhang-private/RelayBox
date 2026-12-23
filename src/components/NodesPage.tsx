@@ -1,0 +1,731 @@
+import { useMemo, useState } from 'react';
+import {
+  Download,
+  Gauge,
+  Plus,
+  RefreshCw,
+  Search,
+  Trash2,
+  X,
+  Zap,
+} from 'lucide-react';
+import {
+  EncryptionLayer,
+  ProtocolType,
+  ProxyNode,
+  SubscriptionSource,
+  TransportType,
+} from '../types/proxy';
+import {
+  ENCRYPTION_LABELS,
+  PROTOCOL_LABELS,
+  formatBytesGb,
+  formatLatency,
+  latencyTone,
+  nowTimeStr,
+} from '../utils/format';
+import { SAMPLE_SUBSCRIPTION_PRESETS, parseSubscriptionPayload } from '../utils/parser';
+
+interface NodesPageProps {
+  nodes: ProxyNode[];
+  subscriptions: SubscriptionSource[];
+  probingAll: boolean;
+  onProbeAll: () => void;
+  onProbeNode: (nodeId: string) => void;
+  onToggleFault: (nodeId: string) => void;
+  onImportSubscription: (sub: SubscriptionSource, newNodes: ProxyNode[]) => void;
+  onSyncSubscription: (subId: string) => void;
+  onDeleteSubscription: (subId: string) => void;
+  onAddNode: (node: ProxyNode) => void;
+  onDeleteNode: (nodeId: string) => void;
+}
+
+export function NodesPage({
+  nodes,
+  subscriptions,
+  probingAll,
+  onProbeAll,
+  onProbeNode,
+  onToggleFault,
+  onImportSubscription,
+  onSyncSubscription,
+  onDeleteSubscription,
+  onAddNode,
+  onDeleteNode,
+}: NodesPageProps) {
+  const [search, setSearch] = useState('');
+  const [protocolFilter, setProtocolFilter] = useState<'all' | ProtocolType>('all');
+  const [statusFilter, setStatusFilter] = useState<'all' | 'online' | 'degraded' | 'offline'>('all');
+  const [sortBy, setSortBy] = useState<'latency' | 'name' | 'bandwidth'>('latency');
+
+  // Import Subscription modal state
+  const [importOpen, setImportOpen] = useState(false);
+  const [subName, setSubName] = useState('');
+  const [subUrl, setSubUrl] = useState('');
+  const [subPayload, setSubPayload] = useState('');
+  const [importError, setImportError] = useState<string | null>(null);
+  const [fetchingUrl, setFetchingUrl] = useState(false);
+
+  // Add manual node modal state
+  const [addNodeOpen, setAddNodeOpen] = useState(false);
+  const [manualName, setManualName] = useState('');
+  const [manualServer, setManualServer] = useState('');
+  const [manualPort, setManualPort] = useState('443');
+  const [manualProtocol, setManualProtocol] = useState<ProtocolType>('vless');
+  const [manualEncryption, setManualEncryption] = useState<EncryptionLayer>('reality');
+  const [manualKey, setManualKey] = useState('');
+  const [manualRegion, setManualRegion] = useState('香港');
+
+  const filteredNodes = useMemo(() => {
+    const q = search.trim().toLowerCase();
+    const list = nodes.filter((n) => {
+      if (protocolFilter !== 'all' && n.protocol !== protocolFilter) return false;
+      if (statusFilter !== 'all' && n.status !== statusFilter) return false;
+      if (
+        q &&
+        !n.name.toLowerCase().includes(q) &&
+        !n.server.toLowerCase().includes(q) &&
+        !n.region.toLowerCase().includes(q)
+      ) {
+        return false;
+      }
+      return true;
+    });
+
+    return [...list].sort((a, b) => {
+      if (sortBy === 'name') return a.name.localeCompare(b.name, 'zh-CN');
+      if (sortBy === 'bandwidth') return b.bandwidthUsedGb - a.bandwidthUsedGb;
+      const la = a.latencyMs ?? 99999;
+      const lb = b.latencyMs ?? 99999;
+      return la - lb;
+    });
+  }, [nodes, search, protocolFilter, statusFilter, sortBy]);
+
+  const handleImportSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setImportError(null);
+
+    let payloadToParse = subPayload.trim();
+
+    if (!payloadToParse && subUrl.trim()) {
+      setFetchingUrl(true);
+      try {
+        const res = await fetch(subUrl.trim());
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        payloadToParse = await res.text();
+      } catch {
+        setFetchingUrl(false);
+        setImportError(
+          '浏览器环境受跨域 (CORS) 限制无法直接拉取该链接，请粘贴订阅原文、分享链接或使用下方示例一键体验；桌面版 Tauri (Rust) 可直接无限制拉取。',
+        );
+        return;
+      } finally {
+        setFetchingUrl(false);
+      }
+    }
+
+    const subId = `sub-${crypto.randomUUID().slice(0, 6)}`;
+    const parsed = parseSubscriptionPayload(payloadToParse, subId);
+
+    if (parsed.nodes.length === 0) {
+      setImportError(parsed.errors[0] || '未能解析出有效节点，请检查链接格式');
+      return;
+    }
+
+    const newSub: SubscriptionSource = {
+      id: subId,
+      name: subName.trim() || `导入订阅 (${parsed.detectedFormat})`,
+      url: subUrl.trim() || 'manual-import://local-payload',
+      format: parsed.detectedFormat,
+      nodeCount: parsed.nodes.length,
+      autoUpdateHours: 12,
+      lastSyncedAt: new Date().toISOString().slice(0, 16).replace('T', ' '),
+      usedGb: 0,
+      totalGb: 200,
+    };
+
+    onImportSubscription(newSub, parsed.nodes);
+    setImportOpen(false);
+    setSubName('');
+    setSubUrl('');
+    setSubPayload('');
+    setImportError(null);
+  };
+
+  const handleManualNodeSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!manualName.trim() || !manualServer.trim()) return;
+    const port = Number(manualPort) || 443;
+    const transport: TransportType =
+      manualProtocol === 'hysteria2' || manualProtocol === 'tuic'
+        ? 'quic'
+        : manualProtocol === 'wireguard'
+          ? 'udp'
+          : 'tcp';
+
+    onAddNode({
+      id: `node-${crypto.randomUUID().slice(0, 8)}`,
+      tag: `${manualProtocol}-${manualServer.replace(/[^a-zA-Z0-9]/g, '-').slice(0, 10)}-${port}`.toLowerCase(),
+      name: manualName.trim(),
+      region: manualRegion.trim() || '国际',
+      countryCode: 'GL',
+      protocol: manualProtocol,
+      server: manualServer.trim(),
+      port,
+      transport,
+      encryption: manualEncryption,
+      uuidOrKey: manualKey.trim() || crypto.randomUUID(),
+      muxEnabled: !['hysteria2', 'tuic', 'wireguard'].includes(manualProtocol),
+      udpSupported: true,
+      latencyMs: Math.round(25 + Math.random() * 80),
+      jitterMs: Number((1.4 + Math.random() * 2.5).toFixed(1)),
+      lossPercent: 0,
+      status: 'online',
+      lastCheckedAt: nowTimeStr(),
+      bandwidthUsedGb: 0,
+      keepAliveMs: 3200,
+      consecutiveFailures: 0,
+    });
+    setAddNodeOpen(false);
+    setManualName('');
+    setManualServer('');
+    setManualKey('');
+  };
+
+  return (
+    <div className="space-y-6">
+      {/* Subscription Sources */}
+      <section className="space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+              订阅源管理
+            </h2>
+            <p className="text-xs text-slate-500 dark:text-slate-400">
+              支持一键解析 VLESS、VMess、Trojan、SS-2022、Hysteria2、TUIC、Base64 与 sing-box JSON。
+            </p>
+          </div>
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={() => setAddNodeOpen(true)}
+              className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#111827] text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 whitespace-nowrap"
+            >
+              <Plus className="w-3.5 h-3.5" />
+              <span>手动添加节点</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setImportOpen(true)}
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium rounded-lg bg-blue-600 hover:bg-blue-700 text-white whitespace-nowrap"
+            >
+              <Download className="w-3.5 h-3.5" />
+              <span>一键导入订阅</span>
+            </button>
+          </div>
+        </div>
+
+        <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4">
+          {subscriptions.map((sub) => {
+            const pct = sub.totalGb > 0 ? Math.min(100, (sub.usedGb / sub.totalGb) * 100) : 0;
+            return (
+              <div
+                key={sub.id}
+                className="rounded-xl bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 p-4 flex flex-col justify-between gap-3"
+              >
+                <div>
+                  <div className="flex items-start justify-between gap-2">
+                    <div className="min-w-0">
+                      <div className="text-sm font-semibold text-slate-900 dark:text-slate-100 truncate">
+                        {sub.name}
+                      </div>
+                      <div className="mt-0.5 text-[11px] font-mono text-slate-500 dark:text-slate-400">
+                        {sub.format} · {sub.nodeCount} 节点 · 上次 {sub.lastSyncedAt}
+                      </div>
+                    </div>
+                    <div className="flex items-center gap-1 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() => onSyncSubscription(sub.id)}
+                        title="同步订阅"
+                        className="p-1.5 rounded text-slate-500 hover:text-blue-600 dark:hover:text-blue-400"
+                      >
+                        <RefreshCw className="w-3.5 h-3.5" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => onDeleteSubscription(sub.id)}
+                        title="删除订阅"
+                        className="p-1.5 rounded text-slate-400 hover:text-red-500"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  </div>
+                </div>
+
+                <div>
+                  <div className="flex items-center justify-between text-[11px] font-mono tabular-nums text-slate-500 dark:text-slate-400 mb-1.5">
+                    <span>
+                      已用 {formatBytesGb(sub.usedGb)} / {formatBytesGb(sub.totalGb)}
+                    </span>
+                    <span>{pct.toFixed(0)}%</span>
+                  </div>
+                  <div className="h-1.5 w-full rounded-full bg-slate-100 dark:bg-slate-800 overflow-hidden">
+                    <div
+                      className={`h-full rounded-full transition-all ${
+                        pct > 85 ? 'bg-amber-500' : 'bg-blue-500'
+                      }`}
+                      style={{ width: `${pct}%` }}
+                    />
+                  </div>
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      </section>
+
+      {/* Node Inventory Table */}
+      <section className="rounded-xl bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 p-5 space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex flex-wrap items-center gap-2.5 flex-1 min-w-[260px]">
+            <div className="relative flex-1 max-w-xs">
+              <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+              <input
+                type="text"
+                value={search}
+                onChange={(e) => setSearch(e.target.value)}
+                placeholder="搜索节点名、地区或地址"
+                className="w-full pl-8 pr-3 py-1.5 text-xs rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-[#0B0F17] text-slate-900 dark:text-slate-100"
+              />
+            </div>
+
+            <select
+              value={protocolFilter}
+              onChange={(e) => setProtocolFilter(e.target.value as 'all' | ProtocolType)}
+              className="px-2.5 py-1.5 text-xs rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-[#0B0F17] text-slate-700 dark:text-slate-200"
+            >
+              <option value="all">全部协议</option>
+              {(Object.keys(PROTOCOL_LABELS) as ProtocolType[]).map((p) => (
+                <option key={p} value={p}>
+                  {PROTOCOL_LABELS[p]}
+                </option>
+              ))}
+            </select>
+
+            <select
+              value={statusFilter}
+              onChange={(e) =>
+                setStatusFilter(e.target.value as 'all' | 'online' | 'degraded' | 'offline')
+              }
+              className="px-2.5 py-1.5 text-xs rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-[#0B0F17] text-slate-700 dark:text-slate-200"
+            >
+              <option value="all">全部状态</option>
+              <option value="online">在线</option>
+              <option value="degraded">高抖动降级</option>
+              <option value="offline">超时离线</option>
+            </select>
+
+            <select
+              value={sortBy}
+              onChange={(e) => setSortBy(e.target.value as 'latency' | 'name' | 'bandwidth')}
+              className="px-2.5 py-1.5 text-xs rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-[#0B0F17] text-slate-700 dark:text-slate-200"
+            >
+              <option value="latency">按延迟排序</option>
+              <option value="name">按名称排序</option>
+              <option value="bandwidth">按流量排序</option>
+            </select>
+          </div>
+
+          <button
+            type="button"
+            onClick={onProbeAll}
+            disabled={probingAll}
+            className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-medium rounded-lg border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-60 whitespace-nowrap"
+          >
+            <Gauge className={`w-3.5 h-3.5 ${probingAll ? 'animate-spin' : ''}`} />
+            <span>{probingAll ? '并发探测中...' : '批量测速'}</span>
+          </button>
+        </div>
+
+        <div className="overflow-x-auto">
+          <table className="w-full text-left border-collapse min-w-[780px]">
+            <thead>
+              <tr className="border-b border-slate-200 dark:border-slate-800 text-[11px] font-medium text-slate-500 dark:text-slate-400">
+                <th className="py-2.5 pr-4">节点名称</th>
+                <th className="py-2.5 pr-4">协议 / 加密层</th>
+                <th className="py-2.5 pr-4">地址与端口</th>
+                <th className="py-2.5 pr-4">状态</th>
+                <th className="py-2.5 pr-4 text-right">延迟 (RTT)</th>
+                <th className="py-2.5 pr-4 text-right">抖动 / 丢包</th>
+                <th className="py-2.5 pr-4 text-right">累计流量</th>
+                <th className="py-2.5 text-right">操作</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-slate-100 dark:divide-slate-800/70 text-xs">
+              {filteredNodes.length === 0 ? (
+                <tr>
+                  <td colSpan={8} className="py-10 text-center text-slate-500 dark:text-slate-400">
+                    未找到匹配的节点，请调整筛选条件或一键导入订阅。
+                  </td>
+                </tr>
+              ) : (
+                filteredNodes.map((node) => {
+                  const tone = latencyTone(node.latencyMs);
+                  return (
+                    <tr
+                      key={node.id}
+                      className="h-11 hover:bg-slate-50 dark:hover:bg-slate-800/40 transition-colors"
+                    >
+                      <td className="py-2.5 pr-4">
+                        <div className="font-medium text-slate-900 dark:text-slate-100 whitespace-nowrap">
+                          {node.name}
+                        </div>
+                        <div className="text-[11px] text-slate-500 dark:text-slate-400">
+                          {node.region} · 更新 {node.lastCheckedAt}
+                        </div>
+                      </td>
+                      <td className="py-2.5 pr-4 whitespace-nowrap">
+                        <span className="font-mono text-slate-800 dark:text-slate-200">
+                          {PROTOCOL_LABELS[node.protocol]}
+                        </span>
+                        <span className="text-slate-400 mx-1.5">·</span>
+                        <span className="text-slate-500 dark:text-slate-400">
+                          {ENCRYPTION_LABELS[node.encryption]}
+                        </span>
+                      </td>
+                      <td className="py-2.5 pr-4 font-mono text-[11px] text-slate-500 dark:text-slate-400 whitespace-nowrap">
+                        {node.server}:{node.port}
+                      </td>
+                      <td className="py-2.5 pr-4 whitespace-nowrap">
+                        <span
+                          className={
+                            node.status === 'online'
+                              ? 'text-emerald-600 dark:text-emerald-400'
+                              : node.status === 'degraded'
+                                ? 'text-amber-600 dark:text-amber-400'
+                                : node.status === 'probing'
+                                  ? 'text-blue-600 dark:text-blue-400'
+                                  : 'text-red-600 dark:text-red-400'
+                          }
+                        >
+                          {node.status === 'online'
+                            ? '在线'
+                            : node.status === 'degraded'
+                              ? '高抖动'
+                              : node.status === 'probing'
+                                ? '测速中'
+                                : node.simulatedFault
+                                  ? '已注入故障'
+                                  : '超时离线'}
+                        </span>
+                      </td>
+                      <td
+                        className={`py-2.5 pr-4 text-right font-mono tabular-nums whitespace-nowrap ${
+                          tone === 'good'
+                            ? 'text-emerald-600 dark:text-emerald-400'
+                            : tone === 'warn'
+                              ? 'text-amber-600 dark:text-amber-400'
+                              : 'text-red-600 dark:text-red-400'
+                        }`}
+                      >
+                        {formatLatency(node.latencyMs)}
+                      </td>
+                      <td className="py-2.5 pr-4 text-right font-mono tabular-nums text-slate-500 dark:text-slate-400 whitespace-nowrap">
+                        {node.jitterMs.toFixed(1)}ms / {node.lossPercent.toFixed(1)}%
+                      </td>
+                      <td className="py-2.5 pr-4 text-right font-mono tabular-nums text-slate-700 dark:text-slate-300 whitespace-nowrap">
+                        {formatBytesGb(node.bandwidthUsedGb)}
+                      </td>
+                      <td className="py-2.5 text-right whitespace-nowrap">
+                        <div className="inline-flex items-center gap-1">
+                          <button
+                            type="button"
+                            onClick={() => onProbeNode(node.id)}
+                            title="单点测速"
+                            className="p-1.5 rounded text-slate-500 hover:text-blue-600 dark:hover:text-blue-400"
+                          >
+                            <Gauge className="w-3.5 h-3.5" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => onToggleFault(node.id)}
+                            title={node.simulatedFault ? '恢复节点' : '模拟断线'}
+                            className={`p-1.5 rounded ${
+                              node.simulatedFault
+                                ? 'text-emerald-600 dark:text-emerald-400'
+                                : 'text-slate-400 hover:text-amber-500'
+                            }`}
+                          >
+                            <Zap className="w-3.5 h-3.5" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => onDeleteNode(node.id)}
+                            title="删除节点"
+                            className="p-1.5 rounded text-slate-400 hover:text-red-500"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
+                      </td>
+                    </tr>
+                  );
+                })
+              )}
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      {/* One-click Subscription Import Modal */}
+      {importOpen && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/65 backdrop-blur-[1px]">
+          <div className="w-full max-w-xl rounded-xl bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-700 p-6 space-y-4">
+            <div className="flex items-center justify-between">
+              <h3 className="text-base font-semibold text-slate-900 dark:text-slate-100">
+                一键导入订阅
+              </h3>
+              <button
+                type="button"
+                onClick={() => setImportOpen(false)}
+                className="p-1 text-slate-400 hover:text-slate-700 dark:hover:text-slate-200"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <form onSubmit={handleImportSubmit} className="space-y-4">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-xs text-slate-500 dark:text-slate-400 mb-1">
+                    订阅名称
+                  </label>
+                  <input
+                    type="text"
+                    value={subName}
+                    onChange={(e) => setSubName(e.target.value)}
+                    placeholder="例如：主力机场订阅"
+                    className="w-full px-3 py-2 text-xs rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-[#0B0F17] text-slate-900 dark:text-slate-100"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs text-slate-500 dark:text-slate-400 mb-1">
+                    订阅 URL（可选）
+                  </label>
+                  <input
+                    type="url"
+                    value={subUrl}
+                    onChange={(e) => setSubUrl(e.target.value)}
+                    placeholder="https://..."
+                    className="w-full px-3 py-2 text-xs font-mono rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-[#0B0F17] text-slate-900 dark:text-slate-100"
+                  />
+                </div>
+              </div>
+
+              <div>
+                <label className="block text-xs text-slate-500 dark:text-slate-400 mb-1">
+                  或直接粘贴分享链接 / Base64 / sing-box JSON
+                </label>
+                <textarea
+                  rows={5}
+                  value={subPayload}
+                  onChange={(e) => setSubPayload(e.target.value)}
+                  placeholder="支持 vless://, vmess://, trojan://, ss://, hysteria2://, tuic:// 或 Base64 订阅内容..."
+                  className="w-full px-3 py-2 text-xs font-mono rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-[#0B0F17] text-slate-900 dark:text-slate-100"
+                />
+              </div>
+
+              <div className="space-y-2">
+                <div className="text-[11px] text-slate-500 dark:text-slate-400">
+                  快速填充真实格式示例（验证即时解析器）：
+                </div>
+                <div className="flex flex-wrap gap-2">
+                  {SAMPLE_SUBSCRIPTION_PRESETS.map((preset) => (
+                    <button
+                      key={preset.id}
+                      type="button"
+                      onClick={() => {
+                        setSubName(preset.label.split(' (')[0]);
+                        setSubUrl(preset.url);
+                        setSubPayload(preset.payload);
+                        setImportError(null);
+                      }}
+                      className="px-2.5 py-1.5 text-[11px] rounded-md border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-300 hover:border-blue-500 hover:text-blue-600 dark:hover:text-blue-400"
+                    >
+                      {preset.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              {importError && (
+                <div className="rounded-lg bg-red-500/10 border border-red-500/25 px-3 py-2 text-xs text-red-600 dark:text-red-400">
+                  {importError}
+                </div>
+              )}
+
+              <div className="flex items-center justify-end gap-2 pt-2">
+                <button
+                  type="button"
+                  onClick={() => setImportOpen(false)}
+                  className="px-4 py-2 text-xs font-medium rounded-lg border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800"
+                >
+                  取消
+                </button>
+                <button
+                  type="submit"
+                  disabled={fetchingUrl}
+                  className="px-4 py-2 text-xs font-medium rounded-lg bg-blue-600 hover:bg-blue-700 text-white disabled:opacity-60"
+                >
+                  {fetchingUrl ? '拉取中...' : '解析并导入'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* Manual Add Node Modal */}
+      {addNodeOpen && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/65 backdrop-blur-[1px]">
+          <div className="w-full max-w-lg rounded-xl bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-700 p-6 space-y-4">
+            <div className="flex items-center justify-between">
+              <h3 className="text-base font-semibold text-slate-900 dark:text-slate-100">
+                手动添加节点
+              </h3>
+              <button
+                type="button"
+                onClick={() => setAddNodeOpen(false)}
+                className="p-1 text-slate-400 hover:text-slate-700 dark:hover:text-slate-200"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <form onSubmit={handleManualNodeSubmit} className="space-y-3.5">
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-xs text-slate-500 dark:text-slate-400 mb-1">
+                    节点名称
+                  </label>
+                  <input
+                    required
+                    type="text"
+                    value={manualName}
+                    onChange={(e) => setManualName(e.target.value)}
+                    placeholder="如：东京专线 03"
+                    className="w-full px-3 py-2 text-xs rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-[#0B0F17] text-slate-900 dark:text-slate-100"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs text-slate-500 dark:text-slate-400 mb-1">
+                    所在地区
+                  </label>
+                  <input
+                    type="text"
+                    value={manualRegion}
+                    onChange={(e) => setManualRegion(e.target.value)}
+                    className="w-full px-3 py-2 text-xs rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-[#0B0F17] text-slate-900 dark:text-slate-100"
+                  />
+                </div>
+              </div>
+
+              <div className="grid grid-cols-3 gap-3">
+                <div className="col-span-2">
+                  <label className="block text-xs text-slate-500 dark:text-slate-400 mb-1">
+                    服务器域名 / IP
+                  </label>
+                  <input
+                    required
+                    type="text"
+                    value={manualServer}
+                    onChange={(e) => setManualServer(e.target.value)}
+                    placeholder="jp.example.net"
+                    className="w-full px-3 py-2 text-xs font-mono rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-[#0B0F17] text-slate-900 dark:text-slate-100"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs text-slate-500 dark:text-slate-400 mb-1">
+                    端口
+                  </label>
+                  <input
+                    required
+                    type="number"
+                    value={manualPort}
+                    onChange={(e) => setManualPort(e.target.value)}
+                    className="w-full px-3 py-2 text-xs font-mono rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-[#0B0F17] text-slate-900 dark:text-slate-100"
+                  />
+                </div>
+              </div>
+
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-xs text-slate-500 dark:text-slate-400 mb-1">
+                    协议类型
+                  </label>
+                  <select
+                    value={manualProtocol}
+                    onChange={(e) => setManualProtocol(e.target.value as ProtocolType)}
+                    className="w-full px-3 py-2 text-xs rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-[#0B0F17] text-slate-900 dark:text-slate-100"
+                  >
+                    {(Object.keys(PROTOCOL_LABELS) as ProtocolType[]).map((p) => (
+                      <option key={p} value={p}>
+                        {PROTOCOL_LABELS[p]}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <div>
+                  <label className="block text-xs text-slate-500 dark:text-slate-400 mb-1">
+                    流量加密层
+                  </label>
+                  <select
+                    value={manualEncryption}
+                    onChange={(e) => setManualEncryption(e.target.value as EncryptionLayer)}
+                    className="w-full px-3 py-2 text-xs rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-[#0B0F17] text-slate-900 dark:text-slate-100"
+                  >
+                    {(Object.keys(ENCRYPTION_LABELS) as EncryptionLayer[]).map((eKey) => (
+                      <option key={eKey} value={eKey}>
+                        {ENCRYPTION_LABELS[eKey]}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              </div>
+
+              <div>
+                <label className="block text-xs text-slate-500 dark:text-slate-400 mb-1">
+                  UUID / 密码 / 密钥（留空自动生成占位）
+                </label>
+                <input
+                  type="text"
+                  value={manualKey}
+                  onChange={(e) => setManualKey(e.target.value)}
+                  className="w-full px-3 py-2 text-xs font-mono rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-[#0B0F17] text-slate-900 dark:text-slate-100"
+                />
+              </div>
+
+              <div className="flex items-center justify-end gap-2 pt-2">
+                <button
+                  type="button"
+                  onClick={() => setAddNodeOpen(false)}
+                  className="px-4 py-2 text-xs font-medium rounded-lg border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300"
+                >
+                  取消
+                </button>
+                <button
+                  type="submit"
+                  className="px-4 py-2 text-xs font-medium rounded-lg bg-blue-600 hover:bg-blue-700 text-white"
+                >
+                  保存节点
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}

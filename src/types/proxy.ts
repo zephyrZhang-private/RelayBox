@@ -1,0 +1,146 @@
+export type ProtocolType =
+  | 'vless'
+  | 'trojan'
+  | 'shadowsocks'
+  | 'hysteria2'
+  | 'tuic'
+  | 'wireguard'
+  | 'vmess';
+
+export type TransportType = 'tcp' | 'ws' | 'grpc' | 'h2' | 'quic' | 'udp';
+
+export type EncryptionLayer =
+  | 'reality'
+  | 'tls13'
+  | 'shadowtls_v3'
+  | 'ss2022_aes_256'
+  | 'chacha20_poly1305'
+  | 'wireguard_noise';
+
+export type HopRole = 'entry' | 'relay' | 'exit';
+
+export type NodeStatus = 'online' | 'degraded' | 'offline' | 'probing';
+
+export interface ProxyNode {
+  id: string;
+  tag: string;
+  name: string;
+  region: string;
+  countryCode: string;
+  protocol: ProtocolType;
+  server: string;
+  port: number;
+  transport: TransportType;
+  encryption: EncryptionLayer;
+  sni?: string;
+  fingerprint?: 'chrome' | 'firefox' | 'safari' | 'random';
+  uuidOrKey: string;
+  password?: string;
+  method?: string;
+  publicKey?: string;
+  shortId?: string;
+  alpn?: string[];
+  muxEnabled: boolean;
+  udpSupported: boolean;
+  latencyMs: number | null; // null means unreachable / timeout
+  jitterMs: number;
+  lossPercent: number;
+  status: NodeStatus;
+  lastCheckedAt: string;
+  subscriptionId?: string;
+  bandwidthUsedGb: number;
+  keepAliveMs: number;
+  consecutiveFailures: number;
+  /** Manually injected fault flag for live failover simulation */
+  simulatedFault?: boolean;
+}
+
+export interface ChainHop {
+  id: string;
+  role: HopRole;
+  nodeId: string;
+  backupNodeIds: string[];
+  activeNodeId: string;
+  paddingEnabled: boolean;
+  multiplex: boolean;
+  timeoutOverrideMs?: number;
+}
+
+export interface FailoverPolicy {
+  enabled: boolean;
+  probeIntervalSec: number;
+  timeoutMs: number;
+  failureThreshold: number;
+  recoveryThreshold: number;
+  cooldownSec: number;
+  preferLowJitter: boolean;
+}
+
+export interface ProxyChain {
+  id: string;
+  name: string;
+  description: string;
+  hops: ChainHop[];
+  failover: FailoverPolicy;
+  updatedAt: string;
+}
+
+export interface SubscriptionSource {
+  id: string;
+  name: string;
+  url: string;
+  format: 'sing-box' | 'clash-meta' | 'uri-list' | 'base64';
+  nodeCount: number;
+  autoUpdateHours: number;
+  lastSyncedAt: string;
+  usedGb: number;
+  totalGb: number;
+  expiresAt?: string;
+}
+
+export interface RouteRule {
+  id: string;
+  name: string;
+  matchType: 'domain_suffix' | 'geosite' | 'geoip' | 'process_name' | 'ip_cidr';
+  pattern: string;
+  action: 'direct' | 'block' | 'chain';
+  targetChainId?: string;
+  enabled: boolean;
+}
+
+export type LogLevel = 'info' | 'failover' | 'warn' | 'error';
+
+export interface LogEntry {
+  id: string;
+  timestamp: string;
+  level: LogLevel;
+  component: string;
+  message: string;
+  detail?: string;
+}
+
+export interface TrafficSample {
+  timeLabel: string;
+  uploadMbps: number;
+  downloadMbps: number;
+  e2eLatencyMs: number;
+}
+
+export interface ClientSettings {
+  theme: 'dark' | 'light';
+  platform: 'macos' | 'windows';
+  tunEnabled: boolean;
+  tunStack: 'system' | 'gvisor' | 'mixed';
+  tunMtu: number;
+  mixedPort: number;
+  clashApiPort: number;
+  strictRoute: boolean;
+  dnsRemote: string;
+  dnsDirect: string;
+  probeUrl: string;
+  probeConcurrency: number;
+  autoStart: boolean;
+  systemProxy: boolean;
+}
+
+export type NavSection = 'overview' | 'chains' | 'nodes' | 'config' | 'settings';

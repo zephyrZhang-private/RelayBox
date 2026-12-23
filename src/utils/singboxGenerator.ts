@@ -1,0 +1,558 @@
+import { ClientSettings, ProxyChain, ProxyNode, RouteRule } from '../types/proxy';
+
+function buildNodeOutbound(
+  node: ProxyNode,
+  detourTag: string | undefined,
+  multiplex: boolean,
+  padding: boolean,
+  tagOverride?: string,
+): Record<string, unknown> {
+  const base: Record<string, unknown> = {
+    type: node.protocol,
+    tag: tagOverride || node.tag,
+    server: node.server,
+    server_port: node.port,
+  };
+
+  if (detourTag) {
+    base.detour = detourTag;
+  }
+
+  switch (node.protocol) {
+    case 'vless':
+      base.uuid = node.uuidOrKey;
+      if (node.transport === 'tcp' && node.encryption === 'reality') {
+        base.flow = 'xtls-rprx-vision';
+      }
+      base.tls = {
+        enabled: true,
+        server_name: node.sni || node.server,
+        utls: {
+          enabled: true,
+          fingerprint: node.fingerprint || 'chrome',
+        },
+        ...(node.encryption === 'reality'
+          ? {
+              reality: {
+                enabled: true,
+                public_key: node.publicKey || 'REPLACE_WITH_PUBLIC_KEY',
+                short_id: node.shortId || '',
+              },
+            }
+          : {}),
+      };
+      break;
+    case 'trojan':
+      base.password = node.uuidOrKey;
+      base.tls = {
+        enabled: true,
+        server_name: node.sni || node.server,
+        utls: {
+          enabled: true,
+          fingerprint: node.fingerprint || 'chrome',
+        },
+      };
+      break;
+    case 'shadowsocks':
+      base.method = node.method || '2022-blake3-aes-256-gcm';
+      base.password = node.uuidOrKey;
+      break;
+    case 'hysteria2':
+      base.password = node.uuidOrKey;
+      base.tls = {
+        enabled: true,
+        server_name: node.sni || node.server,
+        alpn: node.alpn || ['h3'],
+      };
+      break;
+    case 'tuic':
+      base.uuid = node.uuidOrKey;
+      base.password = node.password || '';
+      base.congestion_control = 'bbr';
+      base.tls = {
+        enabled: true,
+        server_name: node.sni || node.server,
+        alpn: node.alpn || ['h3'],
+      };
+      break;
+    case 'wireguard':
+      base.private_key = node.uuidOrKey;
+      base.peer_public_key = node.publicKey || 'REPLACE_WITH_PEER_PUBLIC_KEY';
+      base.local_address = ['10.0.0.2/32'];
+      base.mtu = 1420;
+      break;
+    case 'vmess':
+      base.uuid = node.uuidOrKey;
+      base.security = 'auto';
+      base.tls = {
+        enabled: true,
+        server_name: node.sni || node.server,
+      };
+      break;
+  }
+
+  if (node.transport === 'grpc') {
+    base.transport = { type: 'grpc', service_name: 'relay' };
+  } else if (node.transport === 'ws') {
+    base.transport = { type: 'ws', path: '/ws', headers: { Host: node.sni || node.server } };
+  }
+
+  if (
+    multiplex &&
+    ['vless', 'trojan', 'shadowsocks', 'vmess'].includes(node.protocol)
+  ) {
+    base.multiplex = {
+      enabled: true,
+      protocol: 'h2mux',
+      max_connections: 4,
+      padding,
+    };
+  }
+
+  return base;
+}
+
+export function generateSingboxConfig(
+  activeChain: ProxyChain,
+  allChains: ProxyChain[],
+  nodes: ProxyNode[],
+  rules: RouteRule[],
+  settings: ClientSettings,
+): string {
+  const nodeMap = new Map(nodes.map((n) => [n.id, n]));
+  const outbounds: Array<Record<string, unknown>> = [];
+  const addedTags = new Set<string>();
+
+  const pushChainOutbounds = (chain: ProxyChain) => {
+    let previousTag: string | undefined;
+    chain.hops.forEach((hop, idx) => {
+      const activeNode = nodeMap.get(hop.activeNodeId) || nodeMap.get(hop.nodeId);
+      if (!activeNode) return;
+      const chainedTag = `${chain.id}-hop${idx + 1}-${activeNode.tag}`;
+      if (!addedTags.has(chainedTag)) {
+        outbounds.push(
+          buildNodeOutbound(activeNode, previousTag, hop.multiplex, hop.paddingEnabled, chainedTag),
+        );
+        addedTags.add(chainedTag);
+      }
+
+      // Include backup failover selector group if configured
+      if (hop.backupNodeIds.length > 0 && chain.failover.enabled) {
+        const backupTags: string[] = [chainedTag];
+        hop.backupNodeIds.forEach((bId) => {
+          const bNode = nodeMap.get(bId);
+          if (!bNode) return;
+          const bTag = `${chain.id}-hop${idx + 1}-bk-${bNode.tag}`;
+          if (!addedTags.has(bTag)) {
+            outbounds.push(
+              buildNodeOutbound(bNode, previousTag, hop.multiplex, hop.paddingEnabled, bTag),
+            );
+            addedTags.add(bTag);
+          }
+          backupTags.push(bTag);
+        });
+        const urltestTag = `${chain.id}-hop${idx + 1}-auto`;
+        if (!addedTags.has(urltestTag)) {
+          outbounds.push({
+            type: 'urltest',
+            tag: urltestTag,
+            outbounds: backupTags,
+            url: settings.probeUrl,
+            interval: `${chain.failover.probeIntervalSec}s`,
+            tolerance: 30,
+          });
+          addedTags.add(urltestTag);
+        }
+        previousTag = urltestTag;
+      } else {
+        previousTag = chainedTag;
+      }
+    });
+
+    if (previousTag && !addedTags.has(chain.id)) {
+      outbounds.push({
+        type: 'selector',
+        tag: chain.id,
+        outbounds: [previousTag],
+        default: previousTag,
+      });
+      addedTags.add(chain.id);
+    }
+  };
+
+  // Prioritize active chain first, then others referenced in rules
+  pushChainOutbounds(activeChain);
+  allChains.forEach((c) => {
+    if (c.id !== activeChain.id) pushChainOutbounds(c);
+  });
+
+  outbounds.push({ type: 'direct', tag: 'direct' });
+  outbounds.push({ type: 'block', tag: 'block' });
+
+  const inbounds: Array<Record<string, unknown>> = [
+    {
+      type: 'mixed',
+      tag: 'mixed-in',
+      listen: '127.0.0.1',
+      listen_port: settings.mixedPort,
+      sniff: true,
+    },
+  ];
+
+  if (settings.tunEnabled) {
+    inbounds.push({
+      type: 'tun',
+      tag: 'tun-in',
+      interface_name: settings.platform === 'macos' ? 'utun99' : 'RelayBoxTUN',
+      address: ['172.19.0.1/30'],
+      mtu: settings.tunMtu,
+      auto_route: true,
+      strict_route: settings.strictRoute,
+      stack: settings.tunStack,
+      sniff: true,
+    });
+  }
+
+  const singboxRules: Array<Record<string, unknown>> = [];
+  rules
+    .filter((r) => r.enabled)
+    .forEach((r) => {
+      const values = r.pattern
+        .split(',')
+        .map((s) => s.trim())
+        .filter(Boolean);
+      const outbound =
+        r.action === 'direct'
+          ? 'direct'
+          : r.action === 'block'
+            ? 'block'
+            : r.targetChainId && addedTags.has(r.targetChainId)
+              ? r.targetChainId
+              : activeChain.id;
+
+      singboxRules.push({
+        [r.matchType]: values.length === 1 ? values[0] : values,
+        outbound,
+      });
+    });
+
+  const config = {
+    log: {
+      level: 'info',
+      timestamp: true,
+    },
+    dns: {
+      servers: [
+        {
+          tag: 'dns-remote',
+          address: settings.dnsRemote,
+          detour: activeChain.id,
+        },
+        {
+          tag: 'dns-direct',
+          address: settings.dnsDirect,
+          detour: 'direct',
+        },
+      ],
+      rules: [
+        {
+          geosite: 'cn',
+          server: 'dns-direct',
+        },
+      ],
+      strategy: 'prefer_ipv4',
+    },
+    inbounds,
+    outbounds,
+    route: {
+      rules: singboxRules,
+      final: activeChain.id,
+      auto_detect_interface: true,
+    },
+    experimental: {
+      cache_file: {
+        enabled: true,
+      },
+      clash_api: {
+        external_controller: `127.0.0.1:${settings.clashApiPort}`,
+        secret: '',
+      },
+    },
+  };
+
+  return JSON.stringify(config, null, 2);
+}
+
+export function generateRustTemplates(
+  activeChain: ProxyChain,
+  settings: ClientSettings,
+): Record<'cargo' | 'monitor' | 'singbox' | 'main', { filename: string; content: string }> {
+  const f = activeChain.failover;
+
+  return {
+    cargo: {
+      filename: 'src-tauri/Cargo.toml',
+      content: `[package]
+name = "relaybox-core"
+version = "0.1.0"
+edition = "2021"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = ["tray-icon"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["full"] }
+reqwest = { version = "0.12", features = ["json", "rustls-tls"], default-features = false }
+tokio-tungstenite = "0.24"
+tracing = "0.1"
+tracing-subscriber = "0.3"
+anyhow = "1"
+`,
+    },
+    monitor: {
+      filename: 'src-tauri/src/chain_monitor.rs',
+      content: `use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use serde::{Deserialize, Serialize};
+use tokio::sync::RwLock;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HopHealth {
+    pub hop_id: String,
+    pub active_node_tag: String,
+    pub backup_node_tags: Vec<String>,
+    pub upstream_ready: bool,
+    pub rtt_ms: Option<u32>,
+    pub jitter_ms: f32,
+    pub consecutive_failures: u32,
+    pub last_switch_at: Option<Instant>,
+}
+
+#[derive(Debug, Clone)]
+pub struct FailoverPolicy {
+    pub probe_interval: Duration,
+    pub timeout: Duration,
+    pub failure_threshold: u32,
+    pub cooldown: Duration,
+}
+
+impl Default for FailoverPolicy {
+    fn default() -> Self {
+        Self {
+            // 与当前控制台链式策略保持一致：${activeChain.name}
+            probe_interval: Duration::from_secs(${f.probeIntervalSec}),
+            timeout: Duration::from_millis(${f.timeoutMs}),
+            failure_threshold: ${f.failureThreshold},
+            cooldown: Duration::from_secs(${f.cooldownSec}),
+        }
+    }
+}
+
+/// 并发探测前置依赖节点状态并触发熔断式自动故障转移
+pub async fn run_chain_monitor(
+    state: Arc<RwLock<Vec<HopHealth>>>,
+    client: reqwest::Client,
+    clash_api_base: String,
+    policy: FailoverPolicy,
+) {
+    let mut ticker = tokio::time::interval(policy.probe_interval);
+    loop {
+        ticker.tick().await;
+        let snapshot = state.read().await.clone();
+
+        // 按跳点顺序并发探测，并实时校验前置节点就绪状态
+        let mut results: HashMap<String, Option<u32>> = HashMap::new();
+        let handles: Vec<_> = snapshot
+            .iter()
+            .map(|hop| {
+                let c = client.clone();
+                let url = format!(
+                    "{}/proxies/{}/delay?timeout={}&url=${encodeURIComponent(settings.probeUrl)}",
+                    clash_api_base,
+                    hop.active_node_tag,
+                    policy.timeout.as_millis()
+                );
+                let hop_id = hop.hop_id.clone();
+                tokio::spawn(async move {
+                    let resp = c.get(url).timeout(policy.timeout).send().await;
+                    let delay = match resp {
+                        Ok(r) if r.status().is_success() => r
+                            .json::<serde_json::Value>()
+                            .await
+                            .ok()
+                            .and_then(|v| v["delay"].as_u64())
+                            .map(|d| d as u32),
+                        _ => None,
+                    };
+                    (hop_id, delay)
+                })
+            })
+            .collect();
+
+        for h in handles {
+            if let Ok((id, delay)) = h.await {
+                results.insert(id, delay);
+            }
+        }
+
+        let mut hops = state.write().await;
+        let mut prev_ready = true;
+        for hop in hops.iter_mut() {
+            hop.upstream_ready = prev_ready;
+            match results.get(&hop.hop_id).copied().flatten() {
+                Some(ms) => {
+                    hop.rtt_ms = Some(ms);
+                    hop.consecutive_failures = 0;
+                }
+                None => {
+                    hop.rtt_ms = None;
+                    hop.consecutive_failures += 1;
+                    let can_switch = hop
+                        .last_switch_at
+                        .map(|t| t.elapsed() >= policy.cooldown)
+                        .unwrap_or(true);
+
+                    if hop.consecutive_failures >= policy.failure_threshold && can_switch {
+                        if let Some(next_backup) = hop.backup_node_tags.first().cloned() {
+                            tracing::warn!(
+                                "触发自动故障转移: {} -> {}",
+                                hop.active_node_tag,
+                                next_backup
+                            );
+                            hop.active_node_tag = next_backup;
+                            hop.consecutive_failures = 0;
+                            hop.last_switch_at = Some(Instant::now());
+                        }
+                    }
+                }
+            }
+            prev_ready = hop.upstream_ready && hop.rtt_ms.is_some();
+        }
+    }
+}
+`,
+    },
+    singbox: {
+      filename: 'src-tauri/src/singbox.rs',
+      content: `use std::path::PathBuf;
+use std::process::Stdio;
+use anyhow::{Context, Result};
+use tokio::process::{Child, Command};
+
+pub struct SingBoxRuntime {
+    binary_path: PathBuf,
+    config_path: PathBuf,
+    child: Option<Child>,
+}
+
+impl SingBoxRuntime {
+    pub fn new(binary_path: PathBuf, config_path: PathBuf) -> Self {
+        Self {
+            binary_path,
+            config_path,
+            child: None,
+        }
+    }
+
+    /// 启动前执行 sing-box check，避免损坏配置导致 TUN 中断
+    pub async fn validate_config(&self, json_payload: &str) -> Result<()> {
+        tokio::fs::write(&self.config_path, json_payload).await?;
+        let status = Command::new(&self.binary_path)
+            .args(["check", "-c"])
+            .arg(&self.config_path)
+            .status()
+            .await
+            .context("无法调用 sing-box 校验配置")?;
+        if !status.success() {
+            anyhow::bail!("sing-box 配置校验未通过");
+        }
+        Ok(())
+    }
+
+    pub async fn start(&mut self, json_payload: &str) -> Result<()> {
+        self.stop().await;
+        self.validate_config(json_payload).await?;
+
+        let child = Command::new(&self.binary_path)
+            .args(["run", "-c"])
+            .arg(&self.config_path)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .context("启动 sing-box 内核进程失败")?;
+
+        self.child = Some(child);
+        Ok(())
+    }
+
+    /// 跨平台安全停止进程并释放 ${settings.platform === 'macos' ? 'utun99' : 'WinTUN'} 网卡
+    pub async fn stop(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+        }
+    }
+}
+`,
+    },
+    main: {
+      filename: 'src-tauri/src/main.rs',
+      content: `#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod chain_monitor;
+mod singbox;
+
+use std::sync::Arc;
+use tokio::sync::RwLock;
+use tauri::State;
+
+struct AppState {
+    runtime: Arc<RwLock<singbox::SingBoxRuntime>>,
+}
+
+#[tauri::command]
+async fn apply_chain_config(
+    config_json: String,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    state
+        .runtime
+        .write()
+        .await
+        .start(&config_json)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn disconnect_core(state: State<'_, AppState>) -> Result<(), String> {
+    state.runtime.write().await.stop().await;
+    Ok(())
+}
+
+fn main() {
+    tracing_subscriber::fmt::init();
+
+    let runtime = Arc::new(RwLock::new(singbox::SingBoxRuntime::new(
+        "binaries/sing-box".into(),
+        "config.active.json".into(),
+    )));
+
+    tauri::Builder::default()
+        .manage(AppState { runtime })
+        .invoke_handler(tauri::generate_handler![
+            apply_chain_config,
+            disconnect_core,
+        ])
+        .run(tauri::generate_context!())
+        .expect("启动 RelayBox 桌面端失败");
+}
+`,
+    },
+  };
+}
