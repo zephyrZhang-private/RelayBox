@@ -59,6 +59,14 @@ export function GuidePage({ settings, onNavigate }: GuidePageProps) {
       answer: '所有节点和设置都只保存在当前设备本地（localStorage），不会上传到任何服务器。换浏览器、换电脑或在桌面端使用时，请先点「导出备份」保存 JSON 文件，再到新环境点「导入备份」。',
     },
     {
+      question: '安装桌面版后需要自己下载 sing-box 内核吗？',
+      answer: '不需要。GitHub Actions 打包时已自动下载并内置 sing-box v1.11.15 内核。如果是本地调试或自编译包缺少内核，也可将 sing-box(.exe) 放到程序安装目录或应用数据 bin 目录中，客户端会自动识别。',
+    },
+    {
+      question: '桌面端点击「连接」和「测速」会自动做什么？',
+      answer: `点击「连接」会自动生成配置、启动内置 sing-box 内核，并按「日志与设置」里的开关自动设置系统代理（127.0.0.1:${settings.mixedPort}）；断开或退出软件时会自动恢复系统代理。节点「测速」在桌面端执行真实 TCP 握手延迟探测（网页版受浏览器限制无法探测）。`,
+    },
+    {
       question: '打包后的桌面端怎么检查更新？（免私钥）',
       answer: '项目已移除签名私钥依赖。把代码同步到 GitHub 并运行 Actions 发布新 Release 后，在「日志与设置」填入你的仓库名（格式：用户名/仓库名），点「检查更新」即可检测到新版并跳转下载。',
     },

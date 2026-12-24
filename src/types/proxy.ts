@@ -43,9 +43,14 @@ export interface ProxyNode {
   publicKey?: string;
   shortId?: string;
   alpn?: string[];
+  flow?: string;
+  wsPath?: string;
+  wsHost?: string;
+  grpcServiceName?: string;
+  allowInsecure?: boolean;
   muxEnabled: boolean;
   udpSupported: boolean;
-  latencyMs: number | null; // null means unreachable / timeout
+  latencyMs: number | null; // null means unreachable / timeout / unprobed
   jitterMs: number;
   lossPercent: number;
   status: NodeStatus;
@@ -99,9 +104,14 @@ export interface SubscriptionSource {
   nodeCount: number;
   autoUpdateHours: number;
   lastSyncedAt: string;
-  usedGb: number;
-  totalGb: number;
+  usedGb: number | null;
+  totalGb: number | null;
+  uploadGb?: number | null;
+  downloadGb?: number | null;
   expiresAt?: string;
+  quotaSource?: 'header' | 'manual' | 'unknown';
+  rawUserinfo?: string;
+  allowInsecure?: boolean;
   isDemo?: boolean;
 }
 

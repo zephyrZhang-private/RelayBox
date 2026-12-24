@@ -23,15 +23,23 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release 版本号 (例如 v0.1.0)'
+        description: 'Release 版本号 (例如 v0.1.1)'
         required: false
-        default: 'v0.1.0'
+        default: 'v0.1.1'
 
 permissions:
   contents: write
 
+env:
+  SING_BOX_VERSION: '1.11.15'
+  NPM_CONFIG_FETCH_RETRIES: '5'
+  NPM_CONFIG_FETCH_RETRY_MINTIMEOUT: '10000'
+  NPM_CONFIG_FETCH_RETRY_MAXTIMEOUT: '60000'
+  NPM_CONFIG_FETCH_TIMEOUT: '120000'
+
 jobs:
   build-tauri:
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
@@ -39,29 +47,127 @@ jobs:
           - platform: windows-latest
             args: ''
             target: x86_64-pc-windows-msvc
+            singbox_arch: windows-amd64
+            singbox_ext: zip
           - platform: macos-latest
             args: '--target aarch64-apple-darwin'
             target: aarch64-apple-darwin
+            singbox_arch: darwin-arm64
+            singbox_ext: tar.gz
           - platform: macos-latest
             args: '--target x86_64-apple-darwin'
             target: x86_64-apple-darwin
+            singbox_arch: darwin-amd64
+            singbox_ext: tar.gz
+
     runs-on: \${{ matrix.platform }}
+
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - name: Checkout repository
+        uses: actions/checkout@v5
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v5
         with:
           node-version: 22
-      - uses: dtolnay/rust-toolchain@stable
+          package-manager-cache: false
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
         with:
           targets: \${{ matrix.target }}
-      - run: npm install --legacy-peer-deps --no-audit --no-fund
-      - run: npx --yes @tauri-apps/cli@2 icon src-tauri/icons/icon.svg -o src-tauri/icons
-      - uses: tauri-apps/tauri-action@v0
+
+      - name: Rust cache
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: './src-tauri -> target'
+
+      - name: Sync version from release tag
+        shell: bash
+        env:
+          RELEASE_TAG: \${{ github.event.inputs.tag || github.ref_name }}
+        run: |
+          node -e '
+            const fs = require("fs");
+            const raw = (process.env.RELEASE_TAG || "").trim();
+            const ver = raw.replace(/^[vV]/, "");
+            if (!/^\d+\.\d+\.\d+([-.][0-9A-Za-z.-]+)?$/.test(ver)) {
+              console.log("Skip version sync: non-semver tag:", raw);
+              process.exit(0);
+            }
+            const pkg = JSON.parse(fs.readFileSync("package.json", "utf8"));
+            pkg.version = ver;
+            fs.writeFileSync("package.json", JSON.stringify(pkg, null, 2) + "\n");
+
+            const conf = JSON.parse(fs.readFileSync("src-tauri/tauri.conf.json", "utf8"));
+            conf.version = ver;
+            fs.writeFileSync("src-tauri/tauri.conf.json", JSON.stringify(conf, null, 2) + "\n");
+
+            const cargo = fs.readFileSync("src-tauri/Cargo.toml", "utf8");
+            const nextCargo = cargo.replace(/^version\s*=\s*"[^"]*"/m, \`version = "\${ver}"\`);
+            fs.writeFileSync("src-tauri/Cargo.toml", nextCargo);
+            console.log("Synced version to", ver);
+          '
+
+      - name: Install frontend dependencies (with retry)
+        shell: bash
+        run: |
+          for i in 1 2 3; do
+            npm install --legacy-peer-deps --no-audit --no-fund && exit 0
+            echo "npm install failed (attempt $i), retrying in 10s..."
+            sleep 10
+          done
+          exit 1
+
+      - name: Download and bundle sing-box core
+        shell: bash
+        run: |
+          set -euo pipefail
+          VER="\${SING_BOX_VERSION}"
+          ARCH="\${{ matrix.singbox_arch }}"
+          EXT="\${{ matrix.singbox_ext }}"
+          PKG="sing-box-\${VER}-\${ARCH}"
+          URL="https://github.com/SagerNet/sing-box/releases/download/v\${VER}/\${PKG}.\${EXT}"
+          TMP_DIR="$(mktemp -d)"
+          echo "Downloading \${URL}"
+          curl -fL --retry 5 --retry-delay 5 --retry-all-errors --connect-timeout 30 --max-time 180 "\${URL}" -o "\${TMP_DIR}/singbox.\${EXT}"
+          mkdir -p src-tauri/resources
+          if [ "\${EXT}" = "zip" ]; then
+            unzip -q "\${TMP_DIR}/singbox.zip" -d "\${TMP_DIR}"
+            cp "\${TMP_DIR}/\${PKG}/sing-box.exe" src-tauri/resources/sing-box.exe
+          else
+            tar -xzf "\${TMP_DIR}/singbox.tar.gz" -C "\${TMP_DIR}"
+            cp "\${TMP_DIR}/\${PKG}/sing-box" src-tauri/resources/sing-box
+            chmod +x src-tauri/resources/sing-box
+          fi
+          rm -rf "\${TMP_DIR}"
+          ls -lh src-tauri/resources/
+
+      - name: Generate desktop app icons from SVG
+        shell: bash
+        run: |
+          for i in 1 2 3; do
+            npx --yes @tauri-apps/cli@2 icon src-tauri/icons/icon.svg -o src-tauri/icons && exit 0
+            echo "icon generation failed (attempt $i), retrying in 10s..."
+            sleep 10
+          done
+          exit 1
+
+      - name: Build Tauri application and upload Release
+        uses: tauri-apps/tauri-action@v0
         env:
           GITHUB_TOKEN: \${{ secrets.GITHUB_TOKEN }}
         with:
           tagName: \${{ github.event.inputs.tag || github.ref_name }}
           releaseName: 'RelayBox \${{ github.event.inputs.tag || github.ref_name }}'
+          releaseBody: |
+            自动构建的 RelayBox 桌面端安装包（已内置 \`sing-box\` v1.11.15 内核，开箱即用）：
+            - Windows: \`.exe\` (NSIS 安装包) / \`.msi\`
+            - macOS: \`.dmg\` (Apple Silicon & Intel)
+
+            使用提示：点击「连接」后将自动启动内置 sing-box 内核并按设置开启系统代理（127.0.0.1:10808）；退出软件时会自动恢复系统代理。
+          releaseDraft: false
+          prerelease: false
           args: \${{ matrix.args }}`;
 
 export function ConfigExportPage({
@@ -185,13 +291,13 @@ export function ConfigExportPage({
           </div>
           <div>
             <div className="text-[11px] font-medium text-blue-600 dark:text-blue-400">
-              03 · 下载安装与内核接入
+              03 · 内置内核开箱即用
             </div>
             <div className="mt-1 text-sm font-semibold text-slate-900 dark:text-slate-100">
-              Releases 页面下载安装
+              Actions 自动打包 sing-box
             </div>
             <p className="mt-1 text-xs text-slate-500 dark:text-slate-400 leading-relaxed">
-              目前暂无预编译 Release；构建完成后在仓库 Releases 下载安装包，并将 <span className="font-mono text-slate-700 dark:text-slate-300">sing-box.exe</span> 置于程序目录即可启用本地转发。
+              工作流已自动下载并内置 <span className="font-mono text-slate-700 dark:text-slate-300">sing-box v1.11.15</span>，安装后无需手动下载内核。点击「连接」即自动启动内核并开关系统代理。
             </p>
           </div>
         </div>

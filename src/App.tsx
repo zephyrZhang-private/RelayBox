@@ -13,6 +13,9 @@ import {
 } from './types/proxy';
 import { nowTimeStr } from './utils/format';
 import { isDemoChain, isDemoNode, isDemoSubscription } from './utils/demoDetect';
+import { generateSingboxConfig } from './utils/singboxGenerator';
+import { parseSubscriptionPayload } from './utils/parser';
+import { fetchSubscriptionWithHeaders } from './utils/subscriptionFetch';
 import { Sidebar } from './components/Sidebar';
 import { OverviewPage } from './components/OverviewPage';
 import { ChainBuilderPage } from './components/ChainBuilderPage';
@@ -20,6 +23,29 @@ import { NodesPage } from './components/NodesPage';
 import { ConfigExportPage } from './components/ConfigExportPage';
 import { GuidePage } from './components/GuidePage';
 import { SettingsLogsPage } from './components/SettingsLogsPage';
+
+type TauriInvoke = <T>(cmd: string, args?: Record<string, unknown>) => Promise<T>;
+
+function getTauriInvoke(): TauriInvoke | null {
+  const internals = (
+    window as unknown as {
+      __TAURI_INTERNALS__?: {
+        invoke?: TauriInvoke;
+      };
+    }
+  ).__TAURI_INTERNALS__;
+  return typeof internals?.invoke === 'function' ? internals.invoke : null;
+}
+
+interface CoreStatus {
+  installed: boolean;
+  path: string | null;
+  version: string | null;
+  running: boolean;
+  system_proxy_enabled: boolean;
+  mixed_port: number | null;
+  expected_bin_dir: string | null;
+}
 
 const STORAGE_KEY = 'relaybox_workspace_v1';
 
@@ -48,7 +74,23 @@ function emptyState(): PersistedState {
 function stripLegacyDemoItems(parsed: PersistedState): PersistedState {
   const realNodes = parsed.nodes.filter((n) => !isDemoNode(n));
   const realNodeIds = new Set(realNodes.map((n) => n.id));
-  const realSubs = parsed.subscriptions.filter((s) => !isDemoSubscription(s));
+  const realSubs = parsed.subscriptions
+    .filter((s) => !isDemoSubscription(s))
+    .map((s) => {
+      // Previous versions hardcoded usedGb=0, totalGb=200 without reading real headers.
+      // Convert those unverified records to null so the UI never displays fabricated quota.
+      if (!s.quotaSource && s.usedGb === 0 && s.totalGb === 200) {
+        return {
+          ...s,
+          usedGb: null,
+          totalGb: null,
+          uploadGb: null,
+          downloadGb: null,
+          quotaSource: 'unknown' as const,
+        };
+      }
+      return s;
+    });
   const realChains = parsed.chains
     .filter((c) => !isDemoChain(c, parsed.nodes))
     .map((c) => ({
@@ -114,7 +156,9 @@ export default function App() {
   const [section, setSection] = useState<NavSection>('overview');
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [connected, setConnected] = useState(false);
+  const [connecting, setConnecting] = useState(false);
   const [probingAll, setProbingAll] = useState(false);
+  const [syncingSubId, setSyncingSubId] = useState<string | null>(null);
 
   const [nodes, setNodes] = useState<ProxyNode[]>(initial.nodes);
   const [chains, setChains] = useState<ProxyChain[]>(initial.chains);
@@ -212,6 +256,44 @@ export default function App() {
   const nodesRef = useRef(nodes);
   nodesRef.current = nodes;
 
+  const refreshCoreStatus = useCallback(
+    async (logOnMount = false) => {
+      const invoke = getTauriInvoke();
+      if (!invoke) return null;
+      try {
+        const status = await invoke<CoreStatus>('get_core_status');
+        setConnected(status.running);
+        if (logOnMount) {
+          if (status.installed) {
+            pushLog(
+              'info',
+              'core::singbox',
+              `检测到内置 sing-box 内核${status.version ? `（${status.version}）` : ''}`,
+              status.path || undefined,
+            );
+          } else {
+            pushLog(
+              'warn',
+              'core::singbox',
+              '未检测到 sing-box 内核',
+              status.expected_bin_dir
+                ? `可放入目录：${status.expected_bin_dir}`
+                : '请确认桌面安装包已内置内核或手动放置到安装目录',
+            );
+          }
+        }
+        return status;
+      } catch {
+        return null;
+      }
+    },
+    [pushLog],
+  );
+
+  useEffect(() => {
+    void refreshCoreStatus(true);
+  }, [refreshCoreStatus]);
+
   const triggerFailoverCheck = useCallback(
     (updatedNodes: ProxyNode[]) => {
       const nodeMap = new Map(updatedNodes.map((n) => [n.id, n]));
@@ -253,47 +335,288 @@ export default function App() {
     [pushLog, notify],
   );
 
-  const handleToggleConnection = () => {
-    if (!connected && (!activeChain || activeChain.hops.length === 0)) {
-      notify('请先添加节点并组成代理链后再连接');
+  const handleToggleConnection = async () => {
+    if (connecting) return;
+    const invoke = getTauriInvoke();
+
+    if (connected) {
+      setConnecting(true);
+      try {
+        if (invoke) {
+          await invoke('disconnect_core');
+        }
+        setConnected(false);
+        pushLog('info', 'core::singbox', '已断开代理连接并恢复系统代理设置');
+        notify('已断开连接，已恢复系统代理');
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        pushLog('error', 'core::singbox', '断开连接失败', msg);
+        notify(`断开失败：${msg}`);
+      } finally {
+        setConnecting(false);
+      }
       return;
     }
-    setConnected((prev) => {
-      const next = !prev;
-      const chainName = activeChain?.name || '当前链路';
+
+    if (nodes.length === 0) {
+      notify('请先添加节点或导入订阅后再连接');
+      return;
+    }
+
+    let targetChain = activeChain && activeChain.hops.length > 0 ? activeChain : null;
+    let nextChains = chains;
+
+    // Auto-create a single-hop chain when user imported nodes/subscription and clicks Connect directly
+    if (!targetChain) {
+      const candidate =
+        nodes.find((n) => !n.simulatedFault && n.status !== 'offline') || nodes[0];
+      targetChain = {
+        id: `chain-${crypto.randomUUID().slice(0, 6)}`,
+        name: `直连：${candidate.name}`,
+        description: '',
+        hops: [
+          {
+            id: `hop-${crypto.randomUUID().slice(0, 6)}`,
+            role: 'exit',
+            nodeId: candidate.id,
+            activeNodeId: candidate.id,
+            backupNodeIds: [],
+            paddingEnabled: false,
+            multiplex: candidate.muxEnabled,
+          },
+        ],
+        failover: {
+          enabled: true,
+          probeIntervalSec: 6,
+          timeoutMs: 1000,
+          failureThreshold: 2,
+          recoveryThreshold: 3,
+          cooldownSec: 15,
+          preferLowJitter: true,
+        },
+        updatedAt: new Date().toISOString().slice(0, 16).replace('T', ' '),
+        isDemo: false,
+      };
+      nextChains = [...chains, targetChain];
+      setChains(nextChains);
+      setActiveChainId(targetChain.id);
+      pushLog('info', 'chain::builder', `已自动使用「${candidate.name}」创建单跳代理链`);
+    }
+
+    // Warn early if any active hop is Reality without public key
+    const nodeMap = new Map(nodes.map((n) => [n.id, n]));
+    for (const hop of targetChain.hops) {
+      const n = nodeMap.get(hop.activeNodeId) || nodeMap.get(hop.nodeId);
+      if (n && n.protocol === 'vless' && n.encryption === 'reality' && !n.publicKey) {
+        const msg = `Reality 节点「${n.name}」缺少 publicKey (pbk)，请点击节点编辑补全`;
+        pushLog('error', 'core::singbox', msg);
+        notify(msg);
+        return;
+      }
+    }
+
+    if (!invoke) {
+      setConnected(true);
+      pushLog(
+        'warn',
+        'core::singbox',
+        `网页预览模式：已模拟连接「${targetChain.name}」（未启动真实内核或修改系统代理）`,
+      );
+      notify('当前为网页预览模式，请在桌面端点击连接以启用真实代理和系统代理');
+      return;
+    }
+
+    setConnecting(true);
+    try {
+      const configJson = generateSingboxConfig(
+        targetChain,
+        nextChains,
+        nodes,
+        rules,
+        settings,
+      );
+      await invoke('apply_chain_config', {
+        configJson,
+        mixedPort: settings.mixedPort,
+        enableSystemProxy: settings.systemProxy,
+      });
+      setConnected(true);
+      const proxyHint = settings.systemProxy
+        ? `系统代理 127.0.0.1:${settings.mixedPort}`
+        : `本地混合端口 127.0.0.1:${settings.mixedPort}`;
       pushLog(
         'info',
         'core::singbox',
-        next ? `已连接链路「${chainName}」` : '已断开代理连接',
+        `已启动 sing-box 并连接「${targetChain.name}」`,
+        proxyHint,
       );
-      notify(next ? `已连接：${chainName}` : '已断开连接');
-      return next;
-    });
+      notify(`已连接：${targetChain.name}（${proxyHint}）`);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      setConnected(false);
+      pushLog('error', 'core::singbox', `连接「${targetChain.name}」失败`, msg);
+      notify(`连接失败：${msg.length > 90 ? `${msg.slice(0, 90)}…` : msg}`);
+    } finally {
+      setConnecting(false);
+    }
   };
 
   const handleProbeNode = useCallback(
-    (nodeId: string) => {
+    async (nodeId: string) => {
       const target = nodesRef.current.find((n) => n.id === nodeId);
       if (!target) return;
-      pushLog(
-        'info',
-        'chain::probe',
-        `节点「${target.name}」需在桌面端或 sing-box 内核中实测延迟`,
-        `${target.server}:${target.port}`,
+
+      const invoke = getTauriInvoke();
+      if (!invoke) {
+        pushLog(
+          'info',
+          'chain::probe',
+          `节点「${target.name}」需在桌面端或 sing-box 内核中实测延迟`,
+          `${target.server}:${target.port}`,
+        );
+        notify('网页版无法直接探测真实节点延迟，请在桌面端中点击测速');
+        return;
+      }
+
+      setNodes((prev) =>
+        prev.map((n) => (n.id === nodeId ? { ...n, status: 'probing' as const } : n)),
       );
-      notify('网页版无法直接探测真实节点延迟，请在桌面端或导出的 sing-box 中实测');
+
+      try {
+        const rtt = await invoke<number>('probe_node_tcp', {
+          server: target.server,
+          port: target.port,
+          timeoutMs: 3500,
+        });
+        setNodes((prev) =>
+          prev.map((n) =>
+            n.id === nodeId
+              ? {
+                  ...n,
+                  latencyMs: rtt,
+                  status: rtt > 250 ? ('degraded' as const) : ('online' as const),
+                  lossPercent: 0,
+                  consecutiveFailures: 0,
+                  simulatedFault: false,
+                  lastCheckedAt: nowTimeStr(),
+                }
+              : n,
+          ),
+        );
+        pushLog(
+          'info',
+          'chain::probe',
+          `节点「${target.name}」TCP 延迟 ${rtt} ms`,
+          `${target.server}:${target.port}`,
+        );
+        notify(`${target.name}：${rtt} ms`);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        setNodes((prev) =>
+          prev.map((n) =>
+            n.id === nodeId
+              ? {
+                  ...n,
+                  latencyMs: null,
+                  status: 'offline' as const,
+                  lossPercent: 100,
+                  consecutiveFailures: (n.consecutiveFailures || 0) + 1,
+                  lastCheckedAt: nowTimeStr(),
+                }
+              : n,
+          ),
+        );
+        pushLog(
+          'warn',
+          'chain::probe',
+          `节点「${target.name}」测速不可达`,
+          `${target.server}:${target.port} · ${msg}`,
+        );
+        notify(`${target.name} 不可达：${msg}`);
+      }
     },
     [pushLog, notify],
   );
 
-  const handleProbeAll = useCallback(() => {
-    setProbingAll(false);
-    if (nodesRef.current.length === 0) {
+  const handleProbeAll = useCallback(async () => {
+    const snapshot = nodesRef.current;
+    if (snapshot.length === 0) {
       notify('暂无节点');
       return;
     }
-    notify('网页版无法直接探测真实节点延迟，请在桌面端或导出的 sing-box 中实测');
-  }, [notify]);
+
+    const invoke = getTauriInvoke();
+    if (!invoke) {
+      setProbingAll(false);
+      notify('网页版无法直接探测真实节点延迟，请在桌面端中点击测速');
+      return;
+    }
+
+    setProbingAll(true);
+    setNodes((prev) => prev.map((n) => ({ ...n, status: 'probing' as const })));
+
+    const concurrency = Math.max(1, Math.min(12, settings.probeConcurrency || 6));
+    let okCount = 0;
+    let failCount = 0;
+    const latestResults = new Map<string, Partial<ProxyNode>>();
+    let cursor = 0;
+
+    const worker = async () => {
+      while (cursor < snapshot.length) {
+        const idx = cursor++;
+        const node = snapshot[idx];
+        try {
+          const rtt = await invoke<number>('probe_node_tcp', {
+            server: node.server,
+            port: node.port,
+            timeoutMs: 3500,
+          });
+          okCount += 1;
+          const patch: Partial<ProxyNode> = {
+            latencyMs: rtt,
+            status: rtt > 250 ? 'degraded' : 'online',
+            lossPercent: 0,
+            consecutiveFailures: 0,
+            simulatedFault: false,
+            lastCheckedAt: nowTimeStr(),
+          };
+          latestResults.set(node.id, patch);
+          setNodes((prev) =>
+            prev.map((n) => (n.id === node.id ? { ...n, ...patch } : n)),
+          );
+        } catch {
+          failCount += 1;
+          const patch: Partial<ProxyNode> = {
+            latencyMs: null,
+            status: 'offline',
+            lossPercent: 100,
+            consecutiveFailures: (node.consecutiveFailures || 0) + 1,
+            lastCheckedAt: nowTimeStr(),
+          };
+          latestResults.set(node.id, patch);
+          setNodes((prev) =>
+            prev.map((n) => (n.id === node.id ? { ...n, ...patch } : n)),
+          );
+        }
+      }
+    };
+
+    try {
+      await Promise.all(
+        Array.from({ length: Math.min(concurrency, snapshot.length) }, () => worker()),
+      );
+      const mergedNodes = snapshot.map((n) => ({ ...n, ...(latestResults.get(n.id) || {}) }));
+      triggerFailoverCheck(mergedNodes);
+      pushLog(
+        'info',
+        'chain::probe',
+        `批量 TCP 测速完成：${okCount} 个可用，${failCount} 个超时`,
+      );
+      notify(`测速完成：${okCount} 个可用，${failCount} 个超时`);
+    } finally {
+      setProbingAll(false);
+    }
+  }, [notify, pushLog, settings.probeConcurrency, triggerFailoverCheck]);
 
   const handleToggleFault = useCallback(
     (nodeId: string) => {
@@ -425,22 +748,135 @@ export default function App() {
     const cleanNodes = newNodes.map((n) => ({ ...n, isDemo: false }));
     setSubscriptions((prev) => [{ ...sub, isDemo: false }, ...prev]);
     setNodes((prev) => [...cleanNodes, ...prev]);
-    pushLog('info', 'sub::import', `导入订阅「${sub.name}」，新增 ${cleanNodes.length} 个节点`);
+    pushLog(
+      'info',
+      'sub::import',
+      `导入订阅「${sub.name}」，新增 ${cleanNodes.length} 个节点`,
+      sub.rawUserinfo ? `Userinfo: ${sub.rawUserinfo}` : '未携带 Subscription-Userinfo 响应头',
+    );
     notify(`成功导入 ${cleanNodes.length} 个节点`);
   };
 
-  const handleSyncSubscription = (subId: string) => {
-    const sub = subscriptions.find((s) => s.id === subId);
-    if (!sub) return;
-    setSubscriptions((prev) =>
-      prev.map((s) =>
-        s.id === subId
-          ? { ...s, lastSyncedAt: new Date().toISOString().slice(0, 16).replace('T', ' ') }
-          : s,
-      ),
+  const handleUpdateSubscription = (updated: SubscriptionSource) => {
+    setSubscriptions((prev) => prev.map((s) => (s.id === updated.id ? updated : s)));
+    pushLog(
+      'info',
+      'sub::update',
+      `已更新订阅「${updated.name}」核对信息`,
+      updated.rawUserinfo ? `Userinfo: ${updated.rawUserinfo}` : undefined,
     );
-    pushLog('info', 'sub::sync', `已更新订阅「${sub.name}」时间`);
-    notify(`已更新：${sub.name}`);
+    notify(`已更新订阅信息：${updated.name}`);
+  };
+
+  const handleSyncSubscription = async (subId: string) => {
+    const sub = subscriptions.find((s) => s.id === subId);
+    if (!sub || syncingSubId) return;
+
+    if (!sub.url || sub.url.startsWith('manual-import://') || !/^https?:\/\//i.test(sub.url)) {
+      notify('该订阅为本地粘贴导入，没有远程 URL；请点「一键导入订阅」或「核对」更新');
+      return;
+    }
+
+    setSyncingSubId(subId);
+    try {
+      const fetched = await fetchSubscriptionWithHeaders(sub.url, Boolean(sub.allowInsecure));
+      const parsed = parseSubscriptionPayload(fetched.body, sub.id);
+
+      if (parsed.nodes.length === 0) {
+        const reason = parsed.errors[0] || '未能解析出有效节点';
+        pushLog('error', 'sub::sync', `同步「${sub.name}」失败`, reason);
+        notify(`同步失败：${reason}`);
+        return;
+      }
+
+      const resolvedUserinfo = fetched.userinfo || parsed.extractedMeta?.userinfo || null;
+
+      // Preserve existing node IDs and real probed latencies when matching nodes from this subscription
+      const existingSubNodes = nodesRef.current.filter((n) => n.subscriptionId === sub.id);
+      const otherNodes = nodesRef.current.filter((n) => n.subscriptionId !== sub.id);
+      const usedExistingIds = new Set<string>();
+
+      const reconciledSubNodes = parsed.nodes.map((incoming) => {
+        const exactMatch = existingSubNodes.find(
+          (old) =>
+            !usedExistingIds.has(old.id) &&
+            old.protocol === incoming.protocol &&
+            old.server === incoming.server &&
+            old.port === incoming.port &&
+            old.name === incoming.name,
+        );
+        const looseMatch =
+          exactMatch ||
+          existingSubNodes.find(
+            (old) =>
+              !usedExistingIds.has(old.id) &&
+              old.protocol === incoming.protocol &&
+              old.server === incoming.server &&
+              old.port === incoming.port,
+          );
+        if (looseMatch) {
+          usedExistingIds.add(looseMatch.id);
+          return {
+            ...incoming,
+            id: looseMatch.id,
+            tag: looseMatch.tag,
+            latencyMs: looseMatch.latencyMs,
+            status: looseMatch.status,
+            lossPercent: looseMatch.lossPercent,
+            lastCheckedAt: looseMatch.lastCheckedAt,
+            bandwidthUsedGb: looseMatch.bandwidthUsedGb,
+            consecutiveFailures: looseMatch.consecutiveFailures,
+            isDemo: false,
+          };
+        }
+        return { ...incoming, isDemo: false };
+      });
+
+      setNodes([...reconciledSubNodes, ...otherNodes]);
+      setSubscriptions((prev) =>
+        prev.map((s) => {
+          if (s.id !== sub.id) return s;
+          return {
+            ...s,
+            format: parsed.detectedFormat,
+            nodeCount: reconciledSubNodes.length,
+            autoUpdateHours:
+              fetched.updateIntervalHours ||
+              parsed.extractedMeta?.updateIntervalHours ||
+              s.autoUpdateHours,
+            lastSyncedAt: new Date().toISOString().slice(0, 16).replace('T', ' '),
+            usedGb: resolvedUserinfo ? resolvedUserinfo.usedGb : s.quotaSource === 'manual' ? s.usedGb : null,
+            totalGb: resolvedUserinfo ? resolvedUserinfo.totalGb : s.quotaSource === 'manual' ? s.totalGb : null,
+            uploadGb: resolvedUserinfo ? resolvedUserinfo.uploadGb : s.quotaSource === 'manual' ? s.uploadGb : null,
+            downloadGb: resolvedUserinfo ? resolvedUserinfo.downloadGb : s.quotaSource === 'manual' ? s.downloadGb : null,
+            expiresAt: resolvedUserinfo?.expiresAt || (s.quotaSource === 'manual' ? s.expiresAt : undefined),
+            rawUserinfo: resolvedUserinfo?.rawHeader || (s.quotaSource === 'manual' ? s.rawUserinfo : undefined),
+            quotaSource: resolvedUserinfo ? 'header' : s.quotaSource === 'manual' ? 'manual' : 'unknown',
+          };
+        }),
+      );
+
+      const quotaMsg = resolvedUserinfo
+        ? `，已同步真实流量信息`
+        : `，响应头未提供 Subscription-Userinfo`;
+      pushLog(
+        'info',
+        'sub::sync',
+        `同步「${sub.name}」成功：${reconciledSubNodes.length} 个节点${quotaMsg}`,
+        resolvedUserinfo?.rawHeader,
+      );
+      notify(`同步成功：${reconciledSubNodes.length} 个节点${quotaMsg}`);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      pushLog('error', 'sub::sync', `同步「${sub.name}」失败`, msg);
+      notify(
+        getTauriInvoke()
+          ? `同步失败：${msg}`
+          : `浏览器跨域无法直接同步，请在桌面端同步或重新粘贴 curl -i 原文`,
+      );
+    } finally {
+      setSyncingSubId(null);
+    }
   };
 
   const handleDeleteSubscription = (subId: string) => {
@@ -552,15 +988,16 @@ export default function App() {
 
           <button
             type="button"
-            onClick={handleToggleConnection}
-            className={`inline-flex items-center gap-2 px-4 py-2 rounded-lg text-xs font-medium transition-all whitespace-nowrap shrink-0 ${
+            disabled={connecting}
+            onClick={() => void handleToggleConnection()}
+            className={`inline-flex items-center gap-2 px-4 py-2 rounded-lg text-xs font-medium transition-all whitespace-nowrap shrink-0 disabled:opacity-65 ${
               connected
                 ? 'bg-emerald-600 hover:bg-emerald-500 text-white'
                 : 'bg-slate-900 hover:bg-slate-800 text-white dark:bg-blue-600 dark:hover:bg-blue-500'
             }`}
           >
-            <Power className="w-3.5 h-3.5" />
-            <span>{connected ? '断开连接' : '连接'}</span>
+            <Power className={`w-3.5 h-3.5 ${connecting ? 'animate-pulse' : ''}`} />
+            <span>{connecting ? '处理中...' : connected ? '断开连接' : '连接'}</span>
           </button>
         </header>
 
@@ -589,11 +1026,13 @@ export default function App() {
               nodes={nodes}
               subscriptions={subscriptions}
               probingAll={probingAll}
+              syncingSubId={syncingSubId}
               onProbeAll={handleProbeAll}
               onProbeNode={handleProbeNode}
               onToggleFault={handleToggleFault}
               onImportSubscription={handleImportSubscription}
-              onSyncSubscription={handleSyncSubscription}
+              onUpdateSubscription={handleUpdateSubscription}
+              onSyncSubscription={(subId) => void handleSyncSubscription(subId)}
               onDeleteSubscription={handleDeleteSubscription}
               onExportBackup={handleExportBackup}
               onImportBackup={handleImportBackup}
@@ -607,6 +1046,17 @@ export default function App() {
                   `${realNode.server}:${realNode.port}`,
                 );
                 notify(`已保存到本机：${realNode.name}`);
+              }}
+              onUpdateNode={(node) => {
+                const realNode: ProxyNode = { ...node, isDemo: false };
+                setNodes((prev) => prev.map((n) => (n.id === realNode.id ? realNode : n)));
+                pushLog(
+                  'info',
+                  'nodes::edit',
+                  `已更新节点「${realNode.name}」`,
+                  `${realNode.server}:${realNode.port}`,
+                );
+                notify(`已更新：${realNode.name}`);
               }}
               onDeleteNode={(nodeId) => {
                 setNodes((prev) => prev.filter((n) => n.id !== nodeId));

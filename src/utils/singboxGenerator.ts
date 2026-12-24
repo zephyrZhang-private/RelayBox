@@ -21,37 +21,51 @@ function buildNodeOutbound(
   switch (node.protocol) {
     case 'vless':
       base.uuid = node.uuidOrKey;
-      if (node.transport === 'tcp' && node.encryption === 'reality') {
-        base.flow = 'xtls-rprx-vision';
+      if (node.flow) {
+        base.flow = node.flow;
       }
-      base.tls = {
-        enabled: true,
-        server_name: node.sni || node.server,
-        utls: {
+      if (node.encryption !== 'none') {
+        base.tls = {
           enabled: true,
-          fingerprint: node.fingerprint || 'chrome',
-        },
-        ...(node.encryption === 'reality'
-          ? {
-              reality: {
-                enabled: true,
-                public_key: node.publicKey || 'REPLACE_WITH_PUBLIC_KEY',
-                short_id: node.shortId || '',
-              },
-            }
-          : {}),
-      };
+          server_name: node.sni || node.server,
+          ...(node.allowInsecure ? { insecure: true } : {}),
+          ...(node.encryption === 'reality' || node.fingerprint
+            ? {
+                utls: {
+                  enabled: true,
+                  fingerprint: node.fingerprint || 'chrome',
+                },
+              }
+            : {}),
+          ...(node.encryption === 'reality' && node.publicKey
+            ? {
+                reality: {
+                  enabled: true,
+                  public_key: node.publicKey,
+                  short_id: node.shortId || '',
+                },
+              }
+            : {}),
+        };
+      }
       break;
     case 'trojan':
       base.password = node.uuidOrKey;
-      base.tls = {
-        enabled: true,
-        server_name: node.sni || node.server,
-        utls: {
+      if (node.encryption !== 'none') {
+        base.tls = {
           enabled: true,
-          fingerprint: node.fingerprint || 'chrome',
-        },
-      };
+          server_name: node.sni || node.server,
+          ...(node.allowInsecure ? { insecure: true } : {}),
+          ...(node.fingerprint
+            ? {
+                utls: {
+                  enabled: true,
+                  fingerprint: node.fingerprint,
+                },
+              }
+            : {}),
+        };
+      }
       break;
     case 'shadowsocks':
       base.method = node.method || '2022-blake3-aes-256-gcm';
@@ -62,7 +76,8 @@ function buildNodeOutbound(
       base.tls = {
         enabled: true,
         server_name: node.sni || node.server,
-        alpn: node.alpn || ['h3'],
+        ...(node.allowInsecure ? { insecure: true } : {}),
+        alpn: node.alpn && node.alpn.length > 0 ? node.alpn : ['h3'],
       };
       break;
     case 'tuic':
@@ -72,22 +87,28 @@ function buildNodeOutbound(
       base.tls = {
         enabled: true,
         server_name: node.sni || node.server,
-        alpn: node.alpn || ['h3'],
+        ...(node.allowInsecure ? { insecure: true } : {}),
+        alpn: node.alpn && node.alpn.length > 0 ? node.alpn : ['h3'],
       };
       break;
     case 'wireguard':
       base.private_key = node.uuidOrKey;
-      base.peer_public_key = node.publicKey || 'REPLACE_WITH_PEER_PUBLIC_KEY';
+      if (node.publicKey) {
+        base.peer_public_key = node.publicKey;
+      }
       base.local_address = ['10.0.0.2/32'];
       base.mtu = 1420;
       break;
     case 'vmess':
       base.uuid = node.uuidOrKey;
       base.security = 'auto';
-      base.tls = {
-        enabled: true,
-        server_name: node.sni || node.server,
-      };
+      if (node.encryption !== 'none') {
+        base.tls = {
+          enabled: true,
+          server_name: node.sni || node.server,
+          ...(node.allowInsecure ? { insecure: true } : {}),
+        };
+      }
       break;
     case 'socks':
       base.version = '5';
@@ -107,19 +128,38 @@ function buildNodeOutbound(
         base.tls = {
           enabled: true,
           server_name: node.sni || node.server,
+          ...(node.allowInsecure ? { insecure: true } : {}),
         };
       }
       break;
   }
 
   if (node.transport === 'grpc') {
-    base.transport = { type: 'grpc', service_name: 'relay' };
+    base.transport = {
+      type: 'grpc',
+      service_name: node.grpcServiceName || '',
+    };
   } else if (node.transport === 'ws') {
-    base.transport = { type: 'ws', path: '/ws', headers: { Host: node.sni || node.server } };
+    base.transport = {
+      type: 'ws',
+      path: node.wsPath || '/',
+      ...(node.wsHost || node.sni
+        ? { headers: { Host: node.wsHost || node.sni } }
+        : {}),
+    };
+  } else if (node.transport === 'h2') {
+    base.transport = {
+      type: 'http',
+      ...(node.wsPath ? { path: node.wsPath } : {}),
+      ...(node.wsHost || node.sni ? { host: [node.wsHost || node.sni] } : {}),
+    };
   }
 
+  // sing-box forbids combining xtls-rprx-vision flow with multiplex
+  const isVisionFlow = Boolean(node.flow && node.flow.toLowerCase().includes('vision'));
   if (
     multiplex &&
+    !isVisionFlow &&
     ['vless', 'trojan', 'shadowsocks', 'vmess'].includes(node.protocol)
   ) {
     base.multiplex = {

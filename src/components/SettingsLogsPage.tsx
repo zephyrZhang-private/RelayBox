@@ -2,7 +2,11 @@ import { useMemo, useRef, useState } from 'react';
 import { Download, ExternalLink, RefreshCw, Search, Trash2, Upload } from 'lucide-react';
 import { ClientSettings, LogEntry, LogLevel } from '../types/proxy';
 
-const CURRENT_APP_VERSION = '0.1.0';
+declare const __APP_VERSION__: string;
+const CURRENT_APP_VERSION =
+  typeof __APP_VERSION__ === 'string' && __APP_VERSION__.trim()
+    ? __APP_VERSION__.trim()
+    : '0.1.1';
 
 interface ReleaseCheckResult {
   current_version: string;

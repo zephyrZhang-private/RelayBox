@@ -2,6 +2,7 @@ import { useMemo, useRef, useState } from 'react';
 import {
   Download,
   Gauge,
+  Pencil,
   Plus,
   RefreshCw,
   Search,
@@ -25,22 +26,30 @@ import {
   latencyTone,
   nowTimeStr,
 } from '../utils/format';
-import { SAMPLE_SUBSCRIPTION_PRESETS, parseSubscriptionPayload } from '../utils/parser';
+import {
+  SAMPLE_SUBSCRIPTION_PRESETS,
+  parseSubscriptionPayload,
+  parseSubscriptionUserinfo,
+} from '../utils/parser';
+import { fetchSubscriptionWithHeaders } from '../utils/subscriptionFetch';
 import { isUnprobedNode } from '../utils/demoDetect';
 
 interface NodesPageProps {
   nodes: ProxyNode[];
   subscriptions: SubscriptionSource[];
   probingAll: boolean;
+  syncingSubId: string | null;
   onProbeAll: () => void;
   onProbeNode: (nodeId: string) => void;
   onToggleFault: (nodeId: string) => void;
   onImportSubscription: (sub: SubscriptionSource, newNodes: ProxyNode[]) => void;
+  onUpdateSubscription: (sub: SubscriptionSource) => void;
   onSyncSubscription: (subId: string) => void;
   onDeleteSubscription: (subId: string) => void;
   onExportBackup: () => void;
   onImportBackup: (rawJson: string) => void;
   onAddNode: (node: ProxyNode) => void;
+  onUpdateNode: (node: ProxyNode) => void;
   onDeleteNode: (nodeId: string) => void;
 }
 
@@ -48,15 +57,18 @@ export function NodesPage({
   nodes,
   subscriptions,
   probingAll,
+  syncingSubId,
   onProbeAll,
   onProbeNode,
   onToggleFault,
   onImportSubscription,
+  onUpdateSubscription,
   onSyncSubscription,
   onDeleteSubscription,
   onExportBackup,
   onImportBackup,
   onAddNode,
+  onUpdateNode,
   onDeleteNode,
 }: NodesPageProps) {
   const [search, setSearch] = useState('');
@@ -70,19 +82,41 @@ export function NodesPage({
   const [subName, setSubName] = useState('');
   const [subUrl, setSubUrl] = useState('');
   const [subPayload, setSubPayload] = useState('');
+  const [subUserinfoInput, setSubUserinfoInput] = useState('');
   const [importError, setImportError] = useState<string | null>(null);
   const [fetchingUrl, setFetchingUrl] = useState(false);
   const [allowInsecure, setAllowInsecure] = useState(false);
   const [curlHint, setCurlHint] = useState<string | null>(null);
 
-  // Add manual node modal state
+  // Inspect / Edit Subscription modal state
+  const [editingSubId, setEditingSubId] = useState<string | null>(null);
+  const [editSubName, setEditSubName] = useState('');
+  const [editSubUrl, setEditSubUrl] = useState('');
+  const [editSubUserinfo, setEditSubUserinfo] = useState('');
+  const [editSubAllowInsecure, setEditSubAllowInsecure] = useState(false);
+  const [editSubError, setEditSubError] = useState<string | null>(null);
+
+  // Add / Edit manual node modal state
   const [addNodeOpen, setAddNodeOpen] = useState(false);
+  const [editingNodeId, setEditingNodeId] = useState<string | null>(null);
   const [manualName, setManualName] = useState('');
   const [manualServer, setManualServer] = useState('');
   const [manualPort, setManualPort] = useState('443');
   const [manualProtocol, setManualProtocol] = useState<ProtocolType>('vless');
   const [manualEncryption, setManualEncryption] = useState<EncryptionLayer>('reality');
+  const [manualTransport, setManualTransport] = useState<TransportType>('tcp');
   const [manualKey, setManualKey] = useState('');
+  const [manualPassword, setManualPassword] = useState('');
+  const [manualMethod, setManualMethod] = useState('2022-blake3-aes-256-gcm');
+  const [manualSni, setManualSni] = useState('');
+  const [manualPublicKey, setManualPublicKey] = useState('');
+  const [manualShortId, setManualShortId] = useState('');
+  const [manualFingerprint, setManualFingerprint] = useState<'chrome' | 'firefox' | 'safari' | 'random'>('chrome');
+  const [manualFlow, setManualFlow] = useState('');
+  const [manualWsPath, setManualWsPath] = useState('');
+  const [manualWsHost, setManualWsHost] = useState('');
+  const [manualGrpcService, setManualGrpcService] = useState('');
+  const [manualAllowInsecure, setManualAllowInsecure] = useState(false);
   const [manualRegion, setManualRegion] = useState('香港');
 
   const filteredNodes = useMemo(() => {
@@ -138,31 +172,34 @@ export function NodesPage({
       payloadToParse = '';
     }
 
+    let fetchedMeta: {
+      userinfo: ReturnType<typeof parseSubscriptionUserinfo>;
+      profileTitle?: string;
+      updateIntervalHours?: number;
+    } | null = null;
+
     if (!payloadToParse && targetUrl) {
       setFetchingUrl(true);
-      const tauriInternals = (
-        window as unknown as {
-          __TAURI_INTERNALS__?: {
-            invoke: <T>(cmd: string, args?: Record<string, unknown>) => Promise<T>;
-          };
-        }
-      ).__TAURI_INTERNALS__;
+      const isTauri = Boolean(
+        (
+          window as unknown as {
+            __TAURI_INTERNALS__?: { invoke?: unknown };
+          }
+        ).__TAURI_INTERNALS__?.invoke,
+      );
 
       try {
-        if (tauriInternals?.invoke) {
-          payloadToParse = await tauriInternals.invoke<string>('fetch_subscription', {
-            url: targetUrl,
-            allowInsecure,
-          });
-        } else {
-          const res = await fetch(targetUrl);
-          if (!res.ok) throw new Error(`HTTP ${res.status}`);
-          payloadToParse = await res.text();
-        }
+        const fetched = await fetchSubscriptionWithHeaders(targetUrl, allowInsecure);
+        payloadToParse = fetched.body;
+        fetchedMeta = {
+          userinfo: fetched.userinfo,
+          profileTitle: fetched.profileTitle,
+          updateIntervalHours: fetched.updateIntervalHours,
+        };
       } catch (err) {
         setFetchingUrl(false);
         const msg = err instanceof Error ? err.message : String(err);
-        if (tauriInternals?.invoke) {
+        if (isTauri) {
           setImportError(
             `${msg}。如果该链接为纯 IP 或自签名 HTTPS 证书，请勾选下方「允许跳过 HTTPS 证书校验」后重试。`,
           );
@@ -170,10 +207,10 @@ export function NodesPage({
           const isIpHttps = /^https:\/\/\d{1,3}(\.\d{1,3}){3}/.test(targetUrl);
           setImportError(
             isIpHttps
-              ? '浏览器无法直接拉取纯 IP HTTPS 链接（跨域 CORS 或自签名证书被拦截）。桌面版 Tauri (Windows/macOS) 已内置 Rust 拉取通道；当前网页版请用终端拉取后粘贴原文：'
-              : '浏览器环境受跨域 (CORS) 限制无法直接拉取该链接。桌面版 Tauri 已内置原生拉取；当前网页版请粘贴订阅原文，或用终端命令获取后粘贴：',
+              ? '浏览器无法直接拉取纯 IP HTTPS 链接（跨域 CORS 或自签名证书被拦截）。桌面版已内置原生拉取并保留响应头；网页版请用终端拉取（含 -i 响应头）后直接粘贴全部输出：'
+              : '浏览器受跨域 (CORS) 限制无法直接拉取。桌面版已内置原生拉取并保留响应头；网页版请用终端拉取（含 -i 响应头）后直接粘贴全部输出：',
           );
-          setCurlHint(`curl -k -L -A "sing-box/1.10" "${targetUrl}"`);
+          setCurlHint(`curl -i -k -L -A "sing-box/1.11.15" "${targetUrl}"`);
         }
         return;
       } finally {
@@ -189,16 +226,45 @@ export function NodesPage({
       return;
     }
 
+    const manualUserinfo = subUserinfoInput.trim()
+      ? parseSubscriptionUserinfo(subUserinfoInput)
+      : null;
+    if (subUserinfoInput.trim() && !manualUserinfo) {
+      setImportError(
+        'Subscription-Userinfo 格式无法识别，请使用类似：upload=0; download=0; total=107374182400; expire=1767225600',
+      );
+      return;
+    }
+
+    const resolvedUserinfo =
+      manualUserinfo || fetchedMeta?.userinfo || parsed.extractedMeta?.userinfo || null;
+    const quotaSource: SubscriptionSource['quotaSource'] = manualUserinfo
+      ? 'manual'
+      : resolvedUserinfo
+        ? 'header'
+        : 'unknown';
+
+    const autoTitle = fetchedMeta?.profileTitle || parsed.extractedMeta?.profileTitle;
+
     const newSub: SubscriptionSource = {
       id: subId,
-      name: subName.trim() || `导入订阅 (${parsed.detectedFormat})`,
+      name: subName.trim() || autoTitle || `导入订阅 (${parsed.detectedFormat})`,
       url: targetUrl || 'manual-import://local-payload',
       format: parsed.detectedFormat,
       nodeCount: parsed.nodes.length,
-      autoUpdateHours: 12,
+      autoUpdateHours:
+        fetchedMeta?.updateIntervalHours ||
+        parsed.extractedMeta?.updateIntervalHours ||
+        12,
       lastSyncedAt: new Date().toISOString().slice(0, 16).replace('T', ' '),
-      usedGb: 0,
-      totalGb: 200,
+      usedGb: resolvedUserinfo ? resolvedUserinfo.usedGb : null,
+      totalGb: resolvedUserinfo ? resolvedUserinfo.totalGb : null,
+      uploadGb: resolvedUserinfo ? resolvedUserinfo.uploadGb : null,
+      downloadGb: resolvedUserinfo ? resolvedUserinfo.downloadGb : null,
+      expiresAt: resolvedUserinfo?.expiresAt,
+      rawUserinfo: resolvedUserinfo?.rawHeader,
+      quotaSource,
+      allowInsecure: allowInsecure || undefined,
     };
 
     onImportSubscription(newSub, parsed.nodes);
@@ -206,52 +272,206 @@ export function NodesPage({
     setSubName('');
     setSubUrl('');
     setSubPayload('');
+    setSubUserinfoInput('');
     setImportError(null);
     setCurlHint(null);
+  };
+
+  const openEditSubModal = (sub: SubscriptionSource) => {
+    setEditingSubId(sub.id);
+    setEditSubName(sub.name);
+    setEditSubUrl(sub.url.startsWith('manual-import://') ? '' : sub.url);
+    setEditSubUserinfo(sub.rawUserinfo || '');
+    setEditSubAllowInsecure(Boolean(sub.allowInsecure));
+    setEditSubError(null);
+  };
+
+  const handleEditSubSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!editingSubId) return;
+    const existing = subscriptions.find((s) => s.id === editingSubId);
+    if (!existing) return;
+
+    const raw = editSubUserinfo.trim();
+    const parsedUi = raw ? parseSubscriptionUserinfo(raw) : null;
+    if (raw && !parsedUi) {
+      setEditSubError(
+        '格式无法识别，请输入类似：upload=1024; download=2048; total=107374182400; expire=1767225600',
+      );
+      return;
+    }
+
+    onUpdateSubscription({
+      ...existing,
+      name: editSubName.trim() || existing.name,
+      url: editSubUrl.trim() || 'manual-import://local-payload',
+      allowInsecure: editSubAllowInsecure || undefined,
+      usedGb: parsedUi ? parsedUi.usedGb : null,
+      totalGb: parsedUi ? parsedUi.totalGb : null,
+      uploadGb: parsedUi ? parsedUi.uploadGb : null,
+      downloadGb: parsedUi ? parsedUi.downloadGb : null,
+      expiresAt: parsedUi?.expiresAt,
+      rawUserinfo: parsedUi?.rawHeader,
+      quotaSource: parsedUi ? 'manual' : 'unknown',
+    });
+    setEditingSubId(null);
+    setEditSubError(null);
+  };
+
+  const resetManualForm = () => {
+    setEditingNodeId(null);
+    setManualName('');
+    setManualServer('');
+    setManualPort('443');
+    setManualProtocol('vless');
+    setManualEncryption('reality');
+    setManualTransport('tcp');
+    setManualKey('');
+    setManualPassword('');
+    setManualMethod('2022-blake3-aes-256-gcm');
+    setManualSni('');
+    setManualPublicKey('');
+    setManualShortId('');
+    setManualFingerprint('chrome');
+    setManualFlow('');
+    setManualWsPath('');
+    setManualWsHost('');
+    setManualGrpcService('');
+    setManualAllowInsecure(false);
+    setManualRegion('香港');
+  };
+
+  const openAddNodeModal = () => {
+    resetManualForm();
+    setAddNodeOpen(true);
+  };
+
+  const openEditNodeModal = (node: ProxyNode) => {
+    setEditingNodeId(node.id);
+    setManualName(node.name);
+    setManualRegion(node.region || '国际');
+    setManualServer(node.server);
+    setManualPort(String(node.port));
+    setManualProtocol(node.protocol);
+    setManualEncryption(node.encryption);
+    setManualTransport(node.transport);
+    setManualKey(node.uuidOrKey || '');
+    setManualPassword(node.password || '');
+    setManualMethod(node.method || '2022-blake3-aes-256-gcm');
+    setManualSni(node.sni || '');
+    setManualPublicKey(node.publicKey || '');
+    setManualShortId(node.shortId || '');
+    setManualFingerprint(node.fingerprint || 'chrome');
+    setManualFlow(node.flow || '');
+    setManualWsPath(node.wsPath || '');
+    setManualWsHost(node.wsHost || '');
+    setManualGrpcService(node.grpcServiceName || '');
+    setManualAllowInsecure(Boolean(node.allowInsecure));
+    setAddNodeOpen(true);
+  };
+
+  const handleProtocolChange = (nextProto: ProtocolType) => {
+    setManualProtocol(nextProto);
+    if (nextProto === 'vless') {
+      setManualEncryption('reality');
+      setManualTransport('tcp');
+    } else if (nextProto === 'trojan' || nextProto === 'vmess') {
+      setManualEncryption('tls13');
+      setManualTransport('tcp');
+    } else if (nextProto === 'hysteria2' || nextProto === 'tuic') {
+      setManualEncryption('tls13');
+      setManualTransport('quic');
+    } else if (nextProto === 'shadowsocks') {
+      setManualEncryption('ss2022_aes_256');
+      setManualTransport('tcp');
+    } else if (nextProto === 'wireguard') {
+      setManualEncryption('wireguard_noise');
+      setManualTransport('udp');
+    } else {
+      setManualEncryption('none');
+      setManualTransport('tcp');
+    }
   };
 
   const handleManualNodeSubmit = (e: React.FormEvent) => {
     e.preventDefault();
     if (!manualName.trim() || !manualServer.trim()) return;
     const port = Number(manualPort) || 443;
-    const transport: TransportType =
-      manualProtocol === 'hysteria2' || manualProtocol === 'tuic'
-        ? 'quic'
-        : manualProtocol === 'wireguard'
-          ? 'udp'
-          : 'tcp';
+    const existing = editingNodeId ? nodes.find((n) => n.id === editingNodeId) : undefined;
+    const isVision = manualFlow.trim().toLowerCase().includes('vision');
+    const usesTls =
+      manualEncryption === 'reality' ||
+      manualEncryption === 'tls13' ||
+      manualEncryption === 'shadowtls_v3' ||
+      manualProtocol === 'hysteria2' ||
+      manualProtocol === 'tuic';
 
-    onAddNode({
-      id: `node-${crypto.randomUUID().slice(0, 8)}`,
-      tag: `${manualProtocol}-${manualServer.replace(/[^a-zA-Z0-9]/g, '-').slice(0, 10)}-${port}`.toLowerCase(),
+    const payload: ProxyNode = {
+      ...(existing || {}),
+      id: existing?.id || `node-${crypto.randomUUID().slice(0, 8)}`,
+      tag:
+        existing?.tag ||
+        `${manualProtocol}-${manualServer.replace(/[^a-zA-Z0-9]/g, '-').slice(0, 10)}-${port}`.toLowerCase(),
       name: manualName.trim(),
       region: manualRegion.trim() || '国际',
-      countryCode: 'GL',
+      countryCode: existing?.countryCode || 'GL',
       protocol: manualProtocol,
       server: manualServer.trim(),
       port,
-      transport,
+      transport: manualTransport,
       encryption: manualEncryption,
       uuidOrKey:
         manualProtocol === 'socks' || manualProtocol === 'http'
           ? manualKey.trim()
           : manualKey.trim() || crypto.randomUUID(),
-      muxEnabled: !['hysteria2', 'tuic', 'wireguard', 'socks', 'http'].includes(manualProtocol),
+      method: manualProtocol === 'shadowsocks' ? manualMethod : undefined,
+      password: manualProtocol === 'tuic' ? manualPassword.trim() : undefined,
+      sni: usesTls && manualSni.trim() ? manualSni.trim() : undefined,
+      publicKey:
+        (manualEncryption === 'reality' || manualProtocol === 'wireguard') &&
+        manualPublicKey.trim()
+          ? manualPublicKey.trim()
+          : undefined,
+      shortId:
+        manualEncryption === 'reality' && manualShortId.trim()
+          ? manualShortId.trim()
+          : undefined,
+      fingerprint: usesTls ? manualFingerprint : undefined,
+      flow: manualProtocol === 'vless' && manualFlow.trim() ? manualFlow.trim() : undefined,
+      wsPath:
+        (manualTransport === 'ws' || manualTransport === 'h2') && manualWsPath.trim()
+          ? manualWsPath.trim()
+          : undefined,
+      wsHost:
+        (manualTransport === 'ws' || manualTransport === 'h2') && manualWsHost.trim()
+          ? manualWsHost.trim()
+          : undefined,
+      grpcServiceName:
+        manualTransport === 'grpc' && manualGrpcService.trim()
+          ? manualGrpcService.trim()
+          : undefined,
+      allowInsecure: usesTls && manualEncryption !== 'reality' ? manualAllowInsecure : false,
+      muxEnabled:
+        !isVision && !['hysteria2', 'tuic', 'wireguard', 'socks', 'http'].includes(manualProtocol),
       udpSupported: manualProtocol !== 'http',
-      latencyMs: null,
-      jitterMs: 0,
-      lossPercent: 0,
-      status: 'online',
-      lastCheckedAt: nowTimeStr(),
-      bandwidthUsedGb: 0,
-      keepAliveMs: 3200,
-      consecutiveFailures: 0,
+      latencyMs: existing ? existing.latencyMs : null,
+      jitterMs: existing ? existing.jitterMs : 0,
+      lossPercent: existing ? existing.lossPercent : 0,
+      status: existing ? existing.status : 'online',
+      lastCheckedAt: existing ? existing.lastCheckedAt : nowTimeStr(),
+      bandwidthUsedGb: existing ? existing.bandwidthUsedGb : 0,
+      keepAliveMs: existing ? existing.keepAliveMs : 3200,
+      consecutiveFailures: existing ? existing.consecutiveFailures : 0,
       isDemo: false,
-    });
+    };
+
+    if (existing) {
+      onUpdateNode(payload);
+    } else {
+      onAddNode(payload);
+    }
     setAddNodeOpen(false);
-    setManualName('');
-    setManualServer('');
-    setManualKey('');
+    resetManualForm();
   };
 
   return (
@@ -293,7 +513,7 @@ export function NodesPage({
             </button>
             <button
               type="button"
-              onClick={() => setAddNodeOpen(true)}
+              onClick={openAddNodeModal}
               className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#111827] text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 whitespace-nowrap"
             >
               <Plus className="w-3.5 h-3.5" />
@@ -313,7 +533,11 @@ export function NodesPage({
         {subscriptions.length > 0 && (
         <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4">
           {subscriptions.map((sub) => {
-            const pct = sub.totalGb > 0 ? Math.min(100, (sub.usedGb / sub.totalGb) * 100) : 0;
+            const hasQuota = sub.totalGb !== null && sub.totalGb > 0 && sub.usedGb !== null;
+            const hasUsageOnly = !hasQuota && sub.usedGb !== null;
+            const pct = hasQuota ? Math.min(100, (sub.usedGb! / sub.totalGb!) * 100) : 0;
+            const isSyncing = syncingSubId === sub.id;
+            const liveSubNodeCount = nodes.filter((n) => n.subscriptionId === sub.id).length;
             return (
               <div
                 key={sub.id}
@@ -326,17 +550,26 @@ export function NodesPage({
                         {sub.name}
                       </div>
                       <div className="mt-0.5 text-[11px] font-mono text-slate-500 dark:text-slate-400">
-                        {sub.format} · {sub.nodeCount} 节点 · 上次 {sub.lastSyncedAt}
+                        {sub.format} · {liveSubNodeCount} 节点 · 上次 {sub.lastSyncedAt}
                       </div>
                     </div>
                     <div className="flex items-center gap-1 shrink-0">
                       <button
                         type="button"
-                        onClick={() => onSyncSubscription(sub.id)}
-                        title="同步订阅"
+                        onClick={() => openEditSubModal(sub)}
+                        title="核对 / 编辑订阅信息"
                         className="p-1.5 rounded text-slate-500 hover:text-blue-600 dark:hover:text-blue-400"
                       >
-                        <RefreshCw className="w-3.5 h-3.5" />
+                        <Pencil className="w-3.5 h-3.5" />
+                      </button>
+                      <button
+                        type="button"
+                        disabled={isSyncing}
+                        onClick={() => onSyncSubscription(sub.id)}
+                        title="同步订阅与流量信息"
+                        className="p-1.5 rounded text-slate-500 hover:text-blue-600 dark:hover:text-blue-400 disabled:opacity-50"
+                      >
+                        <RefreshCw className={`w-3.5 h-3.5 ${isSyncing ? 'animate-spin' : ''}`} />
                       </button>
                       <button
                         type="button"
@@ -350,22 +583,45 @@ export function NodesPage({
                   </div>
                 </div>
 
-                <div>
-                  <div className="flex items-center justify-between text-[11px] font-mono tabular-nums text-slate-500 dark:text-slate-400 mb-1.5">
-                    <span>
-                      已用 {formatBytesGb(sub.usedGb)} / {formatBytesGb(sub.totalGb)}
-                    </span>
-                    <span>{pct.toFixed(0)}%</span>
+                {hasQuota ? (
+                  <div className="space-y-1.5">
+                    <div className="flex items-center justify-between text-[11px] font-mono tabular-nums text-slate-700 dark:text-slate-200">
+                      <span>
+                        已用 {formatBytesGb(sub.usedGb!)} / {formatBytesGb(sub.totalGb!)}
+                      </span>
+                      <span>{pct.toFixed(pct < 1 && pct > 0 ? 1 : 0)}%</span>
+                    </div>
+                    <div className="h-1.5 w-full rounded-full bg-slate-100 dark:bg-slate-800 overflow-hidden">
+                      <div
+                        className={`h-full rounded-full transition-all ${
+                          pct > 85 ? 'bg-amber-500' : 'bg-blue-500'
+                        }`}
+                        style={{ width: `${pct}%` }}
+                      />
+                    </div>
+                    <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-0.5 text-[10.5px] font-mono text-slate-500 dark:text-slate-400">
+                      <span>
+                        ↑ {formatBytesGb(sub.uploadGb ?? 0)} · ↓ {formatBytesGb(sub.downloadGb ?? 0)}
+                      </span>
+                      <span>
+                        {sub.expiresAt ? `到期 ${sub.expiresAt}` : '未返回到期时间'}
+                        {sub.quotaSource === 'manual' ? ' · 手动核对' : ''}
+                      </span>
+                    </div>
                   </div>
-                  <div className="h-1.5 w-full rounded-full bg-slate-100 dark:bg-slate-800 overflow-hidden">
-                    <div
-                      className={`h-full rounded-full transition-all ${
-                        pct > 85 ? 'bg-amber-500' : 'bg-blue-500'
-                      }`}
-                      style={{ width: `${pct}%` }}
-                    />
+                ) : hasUsageOnly ? (
+                  <div className="text-[11px] font-mono text-slate-500 dark:text-slate-400 space-y-0.5">
+                    <div>已用 {formatBytesGb(sub.usedGb!)}（未返回套餐总额）</div>
+                    <div>
+                      ↑ {formatBytesGb(sub.uploadGb ?? 0)} · ↓ {formatBytesGb(sub.downloadGb ?? 0)}
+                      {sub.expiresAt ? ` · 到期 ${sub.expiresAt}` : ''}
+                    </div>
                   </div>
-                </div>
+                ) : (
+                  <div className="text-[11px] text-slate-500 dark:text-slate-400 leading-relaxed">
+                    未获取到流量套餐信息（未读取到 <span className="font-mono">Subscription-Userinfo</span> 响应头）。点击右上角「编辑」可粘贴响应头核对，或在桌面端点击刷新同步。
+                  </div>
+                )}
               </div>
             );
           })}
@@ -470,39 +726,71 @@ export function NodesPage({
                         </div>
                       </td>
                       <td className="py-2.5 pr-4 whitespace-nowrap">
-                        <div className="font-mono text-slate-800 dark:text-slate-200">
-                          {PROTOCOL_LABELS[node.protocol]}
+                        <div className="font-mono text-slate-800 dark:text-slate-200 flex items-center gap-1.5">
+                          <span>{PROTOCOL_LABELS[node.protocol]}</span>
+                          {node.transport !== 'tcp' && node.transport !== 'quic' && (
+                            <span className="text-[10px] text-slate-500 dark:text-slate-400">
+                              {node.transport}
+                            </span>
+                          )}
+                          {node.encryption === 'reality' && (
+                            <span
+                              className={`text-[10px] ${
+                                node.publicKey
+                                  ? 'text-emerald-600 dark:text-emerald-400'
+                                  : 'text-amber-600 dark:text-amber-400'
+                              }`}
+                            >
+                              {node.publicKey ? 'pbk✓' : '缺pbk'}
+                              {node.shortId ? ' sid✓' : ''}
+                              {node.flow ? ` ${node.flow.replace('xtls-rprx-', '')}` : ''}
+                            </span>
+                          )}
                         </div>
                         <div className="font-mono text-[11px] text-slate-500 dark:text-slate-400">
                           {node.server}:{node.port}
+                          {node.sni && node.sni !== node.server ? ` · ${node.sni}` : ''}
                         </div>
                       </td>
                       <td
                         className={`py-2.5 pr-4 text-right font-mono tabular-nums whitespace-nowrap ${
-                          unprobed
-                            ? 'text-slate-500 dark:text-slate-400'
-                            : tone === 'good'
-                              ? 'text-emerald-600 dark:text-emerald-400'
-                              : tone === 'warn'
-                                ? 'text-amber-600 dark:text-amber-400'
-                                : 'text-red-600 dark:text-red-400'
+                          node.status === 'probing'
+                            ? 'text-blue-600 dark:text-blue-400'
+                            : unprobed
+                              ? 'text-slate-500 dark:text-slate-400'
+                              : tone === 'good'
+                                ? 'text-emerald-600 dark:text-emerald-400'
+                                : tone === 'warn'
+                                  ? 'text-amber-600 dark:text-amber-400'
+                                  : 'text-red-600 dark:text-red-400'
                         }`}
                       >
-                        {unprobed
-                          ? '待实测'
-                          : node.simulatedFault
-                            ? '已标记故障'
-                            : formatLatency(node.latencyMs)}
+                        {node.status === 'probing'
+                          ? '测速中...'
+                          : unprobed
+                            ? '待实测'
+                            : node.simulatedFault
+                              ? '已标记故障'
+                              : formatLatency(node.latencyMs)}
                       </td>
                       <td className="py-2.5 text-right whitespace-nowrap">
                         <div className="inline-flex items-center gap-1">
                           <button
                             type="button"
                             onClick={() => onProbeNode(node.id)}
-                            title="测速"
+                            disabled={node.status === 'probing'}
+                            title="TCP 测速"
+                            className="p-1.5 rounded text-slate-500 hover:text-blue-600 dark:hover:text-blue-400 disabled:opacity-50"
+                          >
+                            <Gauge className={`w-3.5 h-3.5 ${node.status === 'probing' ? 'animate-spin' : ''}`} />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => openEditNodeModal(node)}
+                            title="编辑节点"
                             className="p-1.5 rounded text-slate-500 hover:text-blue-600 dark:hover:text-blue-400"
                           >
-                            <Gauge className="w-3.5 h-3.5" />
+                            <Pencil className="w-3.5 h-3.5" />
                           </button>
                           <button
                             type="button"
@@ -582,13 +870,26 @@ export function NodesPage({
 
               <div>
                 <label className="block text-xs text-slate-500 dark:text-slate-400 mb-1">
-                  或直接粘贴分享链接 / Base64 / Clash YAML / sing-box JSON
+                  或直接粘贴分享链接 / Base64 / Clash YAML / sing-box JSON / <span className="font-mono">curl -i</span> 完整输出
                 </label>
                 <textarea
                   rows={5}
                   value={subPayload}
                   onChange={(e) => setSubPayload(e.target.value)}
-                  placeholder="支持 vless://, vmess://, trojan://, ss://, hysteria2://, tuic://, Base64, Clash YAML 或 sing-box JSON..."
+                  placeholder="支持 vless://, vmess://, trojan://, ss://, hysteria2://, tuic://, Base64, Clash YAML, sing-box JSON 或含响应头的 curl -i 输出..."
+                  className="w-full px-3 py-2 text-xs font-mono rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-[#0B0F17] text-slate-900 dark:text-slate-100"
+                />
+              </div>
+
+              <div>
+                <label className="block text-xs text-slate-500 dark:text-slate-400 mb-1">
+                  Subscription-Userinfo 响应头（可选，留空自动从响应头读取，不再伪造 200G）
+                </label>
+                <input
+                  type="text"
+                  value={subUserinfoInput}
+                  onChange={(e) => setSubUserinfoInput(e.target.value)}
+                  placeholder="如：upload=1048576; download=2097152; total=107374182400; expire=1767225600"
                   className="w-full px-3 py-2 text-xs font-mono rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-[#0B0F17] text-slate-900 dark:text-slate-100"
                 />
               </div>
@@ -666,56 +967,177 @@ export function NodesPage({
         </div>
       )}
 
-      {/* Manual Add Node Modal */}
+      {/* Inspect / Edit Subscription Modal */}
+      {editingSubId && (() => {
+        const previewUi = editSubUserinfo.trim()
+          ? parseSubscriptionUserinfo(editSubUserinfo)
+          : null;
+        return (
+          <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/65 backdrop-blur-[1px]">
+            <div className="w-full max-w-lg rounded-xl bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-700 p-6 space-y-4">
+              <div className="flex items-center justify-between">
+                <h3 className="text-base font-semibold text-slate-900 dark:text-slate-100">
+                  核对 / 编辑订阅信息
+                </h3>
+                <button
+                  type="button"
+                  onClick={() => setEditingSubId(null)}
+                  className="p-1 text-slate-400 hover:text-slate-700 dark:hover:text-slate-200"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+
+              <form onSubmit={handleEditSubSubmit} className="space-y-3.5">
+                <div>
+                  <label className="block text-xs text-slate-500 dark:text-slate-400 mb-1">
+                    订阅名称
+                  </label>
+                  <input
+                    type="text"
+                    value={editSubName}
+                    onChange={(e) => setEditSubName(e.target.value)}
+                    className="w-full px-3 py-2 text-xs rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-[#0B0F17] text-slate-900 dark:text-slate-100"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs text-slate-500 dark:text-slate-400 mb-1">
+                    订阅 URL（用于刷新同步）
+                  </label>
+                  <input
+                    type="url"
+                    value={editSubUrl}
+                    onChange={(e) => setEditSubUrl(e.target.value)}
+                    placeholder="https://..."
+                    className="w-full px-3 py-2 text-xs font-mono rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-[#0B0F17] text-slate-900 dark:text-slate-100"
+                  />
+                </div>
+                <label className="flex items-center gap-2 text-[11.5px] text-slate-600 dark:text-slate-300 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={editSubAllowInsecure}
+                    onChange={(e) => setEditSubAllowInsecure(e.target.checked)}
+                    className="accent-blue-600"
+                  />
+                  <span>同步时允许跳过 HTTPS 证书校验（桌面端）</span>
+                </label>
+                <div>
+                  <label className="block text-xs text-slate-500 dark:text-slate-400 mb-1">
+                    Subscription-Userinfo 响应头原文（单位：字节，按 1024 换算 GiB）
+                  </label>
+                  <input
+                    type="text"
+                    value={editSubUserinfo}
+                    onChange={(e) => {
+                      setEditSubUserinfo(e.target.value);
+                      setEditSubError(null);
+                    }}
+                    placeholder="upload=0; download=0; total=107374182400; expire=1767225600"
+                    className="w-full px-3 py-2 text-xs font-mono rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-[#0B0F17] text-slate-900 dark:text-slate-100"
+                  />
+                  {previewUi && (
+                    <div className="mt-2 rounded-md bg-slate-100 dark:bg-[#0B0F17] px-3 py-2 text-[11px] font-mono text-slate-700 dark:text-slate-300 space-y-0.5">
+                      <div>
+                        ↑ 上传 {formatBytesGb(previewUi.uploadGb)} ({previewUi.uploadBytes} B)
+                      </div>
+                      <div>
+                        ↓ 下载 {formatBytesGb(previewUi.downloadGb)} ({previewUi.downloadBytes} B)
+                      </div>
+                      <div>
+                        总计{' '}
+                        {previewUi.totalGb !== null
+                          ? `${formatBytesGb(previewUi.totalGb)} (${previewUi.totalBytes} B)`
+                          : '未提供'}
+                        {previewUi.expiresAt ? ` · 到期 ${previewUi.expiresAt}` : ''}
+                      </div>
+                    </div>
+                  )}
+                </div>
+
+                {editSubError && (
+                  <div className="rounded-lg bg-red-500/10 border border-red-500/25 px-3 py-2 text-xs text-red-600 dark:text-red-400">
+                    {editSubError}
+                  </div>
+                )}
+
+                <div className="flex items-center justify-end gap-2 pt-2">
+                  <button
+                    type="button"
+                    onClick={() => setEditingSubId(null)}
+                    className="px-4 py-2 text-xs font-medium rounded-lg border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300"
+                  >
+                    取消
+                  </button>
+                  <button
+                    type="submit"
+                    className="px-4 py-2 text-xs font-medium rounded-lg bg-blue-600 hover:bg-blue-700 text-white"
+                  >
+                    保存核对结果
+                  </button>
+                </div>
+              </form>
+            </div>
+          </div>
+        );
+      })()}
+
+      {/* Manual Add / Edit Node Modal */}
       {addNodeOpen && (
         <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/65 backdrop-blur-[1px]">
-          <div className="w-full max-w-lg rounded-xl bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-700 p-6 space-y-4">
+          <div className="w-full max-w-xl max-h-[88vh] overflow-y-auto rounded-xl bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-700 p-6 space-y-4">
             <div className="flex items-center justify-between">
               <h3 className="text-base font-semibold text-slate-900 dark:text-slate-100">
-                手动添加节点
+                {editingNodeId ? '编辑节点' : '手动添加节点'}
               </h3>
               <button
                 type="button"
-                onClick={() => setAddNodeOpen(false)}
+                onClick={() => {
+                  setAddNodeOpen(false);
+                  resetManualForm();
+                }}
                 className="p-1 text-slate-400 hover:text-slate-700 dark:hover:text-slate-200"
               >
                 <X className="w-4 h-4" />
               </button>
             </div>
 
-            <div className="flex flex-wrap items-center gap-2 text-[11px]">
-              <span className="text-slate-500 dark:text-slate-400">快捷填入本机其他软件代理：</span>
-              <button
-                type="button"
-                onClick={() => {
-                  setManualName('本机 SOCKS5 前置');
-                  setManualRegion('本机');
-                  setManualServer('127.0.0.1');
-                  setManualPort('7890');
-                  setManualProtocol('socks');
-                  setManualEncryption('none');
-                  setManualKey('');
-                }}
-                className="px-2 py-1 rounded border border-slate-200 dark:border-white/[0.1] text-slate-700 dark:text-slate-200 hover:border-blue-500"
-              >
-                127.0.0.1:7890 (SOCKS5)
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  setManualName('本机 HTTP 前置');
-                  setManualRegion('本机');
-                  setManualServer('127.0.0.1');
-                  setManualPort('7890');
-                  setManualProtocol('http');
-                  setManualEncryption('none');
-                  setManualKey('');
-                }}
-                className="px-2 py-1 rounded border border-slate-200 dark:border-white/[0.1] text-slate-700 dark:text-slate-200 hover:border-blue-500"
-              >
-                127.0.0.1:7890 (HTTP)
-              </button>
-            </div>
+            {!editingNodeId && (
+              <div className="flex flex-wrap items-center gap-2 text-[11px]">
+                <span className="text-slate-500 dark:text-slate-400">快捷填入本机其他软件代理：</span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setManualName('本机 SOCKS5 前置');
+                    setManualRegion('本机');
+                    setManualServer('127.0.0.1');
+                    setManualPort('7890');
+                    setManualProtocol('socks');
+                    setManualEncryption('none');
+                    setManualTransport('tcp');
+                    setManualKey('');
+                  }}
+                  className="px-2 py-1 rounded border border-slate-200 dark:border-white/[0.1] text-slate-700 dark:text-slate-200 hover:border-blue-500"
+                >
+                  127.0.0.1:7890 (SOCKS5)
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setManualName('本机 HTTP 前置');
+                    setManualRegion('本机');
+                    setManualServer('127.0.0.1');
+                    setManualPort('7890');
+                    setManualProtocol('http');
+                    setManualEncryption('none');
+                    setManualTransport('tcp');
+                    setManualKey('');
+                  }}
+                  className="px-2 py-1 rounded border border-slate-200 dark:border-white/[0.1] text-slate-700 dark:text-slate-200 hover:border-blue-500"
+                >
+                  127.0.0.1:7890 (HTTP)
+                </button>
+              </div>
+            )}
 
             <form onSubmit={handleManualNodeSubmit} className="space-y-3.5">
               <div className="grid grid-cols-2 gap-3">
@@ -728,7 +1150,7 @@ export function NodesPage({
                     type="text"
                     value={manualName}
                     onChange={(e) => setManualName(e.target.value)}
-                    placeholder="如：东京专线 03"
+                    placeholder="如：美国 VPS Reality"
                     className="w-full px-3 py-2 text-xs rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-[#0B0F17] text-slate-900 dark:text-slate-100"
                   />
                 </div>
@@ -755,7 +1177,7 @@ export function NodesPage({
                     type="text"
                     value={manualServer}
                     onChange={(e) => setManualServer(e.target.value)}
-                    placeholder="jp.example.net"
+                    placeholder="vps.example.com"
                     className="w-full px-3 py-2 text-xs font-mono rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-[#0B0F17] text-slate-900 dark:text-slate-100"
                   />
                 </div>
@@ -766,6 +1188,8 @@ export function NodesPage({
                   <input
                     required
                     type="number"
+                    min={1}
+                    max={65535}
                     value={manualPort}
                     onChange={(e) => setManualPort(e.target.value)}
                     className="w-full px-3 py-2 text-xs font-mono rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-[#0B0F17] text-slate-900 dark:text-slate-100"
@@ -773,14 +1197,14 @@ export function NodesPage({
                 </div>
               </div>
 
-              <div className="grid grid-cols-2 gap-3">
+              <div className="grid grid-cols-3 gap-3">
                 <div>
                   <label className="block text-xs text-slate-500 dark:text-slate-400 mb-1">
                     协议类型
                   </label>
                   <select
                     value={manualProtocol}
-                    onChange={(e) => setManualProtocol(e.target.value as ProtocolType)}
+                    onChange={(e) => handleProtocolChange(e.target.value as ProtocolType)}
                     className="w-full px-3 py-2 text-xs rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-[#0B0F17] text-slate-900 dark:text-slate-100"
                   >
                     {(Object.keys(PROTOCOL_LABELS) as ProtocolType[]).map((p) => (
@@ -806,29 +1230,253 @@ export function NodesPage({
                     ))}
                   </select>
                 </div>
+                <div>
+                  <label className="block text-xs text-slate-500 dark:text-slate-400 mb-1">
+                    传输方式
+                  </label>
+                  <select
+                    value={manualTransport}
+                    onChange={(e) => setManualTransport(e.target.value as TransportType)}
+                    className="w-full px-3 py-2 text-xs rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-[#0B0F17] text-slate-900 dark:text-slate-100"
+                  >
+                    <option value="tcp">TCP</option>
+                    <option value="ws">WebSocket (ws)</option>
+                    <option value="grpc">gRPC</option>
+                    <option value="h2">HTTP/2 (h2)</option>
+                    <option value="quic">QUIC</option>
+                    <option value="udp">UDP</option>
+                  </select>
+                </div>
               </div>
 
               <div>
                 <label className="block text-xs text-slate-500 dark:text-slate-400 mb-1">
                   {manualProtocol === 'socks' || manualProtocol === 'http'
                     ? '认证信息（可选，格式 user:password，无认证留空）'
-                    : 'UUID / 密码 / 密钥（留空自动生成占位）'}
+                    : manualProtocol === 'vless' || manualProtocol === 'vmess' || manualProtocol === 'tuic'
+                      ? 'UUID'
+                      : manualProtocol === 'wireguard'
+                        ? '本地私钥 (private_key)'
+                        : '密码 / 密钥'}
                 </label>
                 <input
                   type="text"
                   value={manualKey}
                   onChange={(e) => setManualKey(e.target.value)}
                   placeholder={
-                    manualProtocol === 'socks' || manualProtocol === 'http' ? '留空表示免认证' : ''
+                    manualProtocol === 'socks' || manualProtocol === 'http'
+                      ? '留空表示免认证'
+                      : manualProtocol === 'vless' || manualProtocol === 'vmess' || manualProtocol === 'tuic'
+                        ? 'xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx'
+                        : ''
                   }
                   className="w-full px-3 py-2 text-xs font-mono rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-[#0B0F17] text-slate-900 dark:text-slate-100"
                 />
               </div>
 
+              {manualProtocol === 'shadowsocks' && (
+                <div>
+                  <label className="block text-xs text-slate-500 dark:text-slate-400 mb-1">
+                    Shadowsocks 加密方法 (method)
+                  </label>
+                  <select
+                    value={manualMethod}
+                    onChange={(e) => setManualMethod(e.target.value)}
+                    className="w-full px-3 py-2 text-xs font-mono rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-[#0B0F17] text-slate-900 dark:text-slate-100"
+                  >
+                    <option value="2022-blake3-aes-256-gcm">2022-blake3-aes-256-gcm</option>
+                    <option value="2022-blake3-aes-128-gcm">2022-blake3-aes-128-gcm</option>
+                    <option value="aes-256-gcm">aes-256-gcm</option>
+                    <option value="chacha20-ietf-poly1305">chacha20-ietf-poly1305</option>
+                  </select>
+                </div>
+              )}
+
+              {manualProtocol === 'tuic' && (
+                <div>
+                  <label className="block text-xs text-slate-500 dark:text-slate-400 mb-1">
+                    TUIC 密码 (password)
+                  </label>
+                  <input
+                    type="text"
+                    value={manualPassword}
+                    onChange={(e) => setManualPassword(e.target.value)}
+                    className="w-full px-3 py-2 text-xs font-mono rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-[#0B0F17] text-slate-900 dark:text-slate-100"
+                  />
+                </div>
+              )}
+
+              {manualProtocol === 'wireguard' && (
+                <div>
+                  <label className="block text-xs text-slate-500 dark:text-slate-400 mb-1">
+                    对端公钥 (peer_public_key)
+                  </label>
+                  <input
+                    type="text"
+                    value={manualPublicKey}
+                    onChange={(e) => setManualPublicKey(e.target.value)}
+                    className="w-full px-3 py-2 text-xs font-mono rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-[#0B0F17] text-slate-900 dark:text-slate-100"
+                  />
+                </div>
+              )}
+
+              {/* TLS / Reality fields */}
+              {(manualEncryption === 'reality' ||
+                manualEncryption === 'tls13' ||
+                manualEncryption === 'shadowtls_v3' ||
+                manualProtocol === 'hysteria2' ||
+                manualProtocol === 'tuic') && (
+                <div className="rounded-lg border border-slate-200 dark:border-slate-700/80 bg-slate-50/70 dark:bg-[#0B0F17]/70 p-3.5 space-y-3">
+                  <div className="text-[11px] font-medium text-slate-700 dark:text-slate-300">
+                    {manualEncryption === 'reality' ? 'VLESS Reality / TLS 参数' : 'TLS 安全参数'}
+                  </div>
+
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <div>
+                      <label className="block text-[11px] text-slate-500 dark:text-slate-400 mb-1">
+                        SNI / 伪装域名 (server_name)
+                      </label>
+                      <input
+                        type="text"
+                        value={manualSni}
+                        onChange={(e) => setManualSni(e.target.value)}
+                        placeholder="如：www.apple.com"
+                        className="w-full px-2.5 py-1.5 text-xs font-mono rounded-md border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#111827] text-slate-900 dark:text-slate-100"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-[11px] text-slate-500 dark:text-slate-400 mb-1">
+                        uTLS 指纹 (fp)
+                      </label>
+                      <select
+                        value={manualFingerprint}
+                        onChange={(e) =>
+                          setManualFingerprint(
+                            e.target.value as 'chrome' | 'firefox' | 'safari' | 'random',
+                          )
+                        }
+                        className="w-full px-2.5 py-1.5 text-xs font-mono rounded-md border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#111827] text-slate-900 dark:text-slate-100"
+                      >
+                        <option value="chrome">chrome</option>
+                        <option value="firefox">firefox</option>
+                        <option value="safari">safari</option>
+                        <option value="random">random</option>
+                      </select>
+                    </div>
+                  </div>
+
+                  {manualEncryption === 'reality' && (
+                    <>
+                      <div>
+                        <label className="block text-[11px] text-slate-500 dark:text-slate-400 mb-1">
+                          Public Key (pbk) — Reality 必填
+                        </label>
+                        <input
+                          type="text"
+                          value={manualPublicKey}
+                          onChange={(e) => setManualPublicKey(e.target.value)}
+                          placeholder="粘贴服务端生成的 Reality 公钥"
+                          className="w-full px-2.5 py-1.5 text-xs font-mono rounded-md border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#111827] text-slate-900 dark:text-slate-100"
+                        />
+                      </div>
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                        <div>
+                          <label className="block text-[11px] text-slate-500 dark:text-slate-400 mb-1">
+                            Short ID (sid，可选)
+                          </label>
+                          <input
+                            type="text"
+                            value={manualShortId}
+                            onChange={(e) => setManualShortId(e.target.value)}
+                            placeholder="如：a1b2c3d4"
+                            className="w-full px-2.5 py-1.5 text-xs font-mono rounded-md border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#111827] text-slate-900 dark:text-slate-100"
+                          />
+                        </div>
+                        {manualProtocol === 'vless' && (
+                          <div>
+                            <label className="block text-[11px] text-slate-500 dark:text-slate-400 mb-1">
+                              流控 (flow，可选)
+                            </label>
+                            <select
+                              value={manualFlow}
+                              onChange={(e) => setManualFlow(e.target.value)}
+                              className="w-full px-2.5 py-1.5 text-xs font-mono rounded-md border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#111827] text-slate-900 dark:text-slate-100"
+                            >
+                              <option value="">留空（默认）</option>
+                              <option value="xtls-rprx-vision">xtls-rprx-vision</option>
+                            </select>
+                          </div>
+                        )}
+                      </div>
+                    </>
+                  )}
+
+                  {manualEncryption !== 'reality' && (
+                    <label className="flex items-center gap-2 text-[11.5px] text-slate-600 dark:text-slate-300 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={manualAllowInsecure}
+                        onChange={(e) => setManualAllowInsecure(e.target.checked)}
+                        className="accent-blue-600"
+                      />
+                      <span>跳过 TLS 证书校验（自签名证书节点勾选 allowInsecure）</span>
+                    </label>
+                  )}
+                </div>
+              )}
+
+              {/* Transport specific fields */}
+              {(manualTransport === 'ws' || manualTransport === 'h2') && (
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 rounded-lg border border-slate-200 dark:border-slate-700/80 bg-slate-50/70 dark:bg-[#0B0F17]/70 p-3.5">
+                  <div>
+                    <label className="block text-[11px] text-slate-500 dark:text-slate-400 mb-1">
+                      路径 (path)
+                    </label>
+                    <input
+                      type="text"
+                      value={manualWsPath}
+                      onChange={(e) => setManualWsPath(e.target.value)}
+                      placeholder="/ws"
+                      className="w-full px-2.5 py-1.5 text-xs font-mono rounded-md border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#111827] text-slate-900 dark:text-slate-100"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[11px] text-slate-500 dark:text-slate-400 mb-1">
+                      伪装 Host（可选）
+                    </label>
+                    <input
+                      type="text"
+                      value={manualWsHost}
+                      onChange={(e) => setManualWsHost(e.target.value)}
+                      placeholder="cdn.example.com"
+                      className="w-full px-2.5 py-1.5 text-xs font-mono rounded-md border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#111827] text-slate-900 dark:text-slate-100"
+                    />
+                  </div>
+                </div>
+              )}
+
+              {manualTransport === 'grpc' && (
+                <div className="rounded-lg border border-slate-200 dark:border-slate-700/80 bg-slate-50/70 dark:bg-[#0B0F17]/70 p-3.5">
+                  <label className="block text-[11px] text-slate-500 dark:text-slate-400 mb-1">
+                    gRPC Service Name
+                  </label>
+                  <input
+                    type="text"
+                    value={manualGrpcService}
+                    onChange={(e) => setManualGrpcService(e.target.value)}
+                    placeholder="如：grpc-service"
+                    className="w-full px-2.5 py-1.5 text-xs font-mono rounded-md border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#111827] text-slate-900 dark:text-slate-100"
+                  />
+                </div>
+              )}
+
               <div className="flex items-center justify-end gap-2 pt-2">
                 <button
                   type="button"
-                  onClick={() => setAddNodeOpen(false)}
+                  onClick={() => {
+                    setAddNodeOpen(false);
+                    resetManualForm();
+                  }}
                   className="px-4 py-2 text-xs font-medium rounded-lg border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300"
                 >
                   取消
@@ -837,7 +1485,7 @@ export function NodesPage({
                   type="submit"
                   className="px-4 py-2 text-xs font-medium rounded-lg bg-blue-600 hover:bg-blue-700 text-white"
                 >
-                  保存节点
+                  {editingNodeId ? '保存修改' : '保存节点'}
                 </button>
               </div>
             </form>

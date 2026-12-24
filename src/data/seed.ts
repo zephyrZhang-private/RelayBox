@@ -440,7 +440,7 @@ export const SEED_RULES: RouteRule[] = [
     matchType: 'geosite',
     pattern: 'category-ads-all',
     action: 'block',
-    enabled: true,
+    enabled: false,
   },
 ];
 
@@ -448,7 +448,7 @@ export const SEED_SETTINGS: ClientSettings = {
   theme: 'dark',
   platform: 'macos',
   routingMode: 'selected',
-  tunEnabled: true,
+  tunEnabled: false,
   tunStack: 'mixed',
   tunMtu: 9000,
   mixedPort: 10808,
@@ -459,7 +459,7 @@ export const SEED_SETTINGS: ClientSettings = {
   probeUrl: 'https://www.gstatic.com/generate_204',
   probeConcurrency: 6,
   autoStart: true,
-  systemProxy: false,
+  systemProxy: true,
   githubRepo: '',
 };
 

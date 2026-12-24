@@ -40,9 +40,11 @@ export function formatSpeed(mbps: number): string {
 }
 
 export function formatBytesGb(gb: number): string {
-  if (gb < 1) return `${Math.round(gb * 1024)} MB`;
+  if (!Number.isFinite(gb) || gb < 0) return '0 MB';
+  if (gb === 0) return '0 GB';
+  if (gb < 1) return `${(gb * 1024).toFixed(1).replace(/\.0$/, '')} MB`;
   if (gb >= 1024) return `${(gb / 1024).toFixed(2)} TB`;
-  return `${gb.toFixed(1)} GB`;
+  return `${gb.toFixed(2).replace(/\.00$/, '').replace(/(\.\d)0$/, '$1')} GB`;
 }
 
 export function nowTimeStr(): string {
