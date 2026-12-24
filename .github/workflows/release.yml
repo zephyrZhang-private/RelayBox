@@ -67,75 +67,21 @@ jobs:
           workspaces: './src-tauri -> target'
 
       - name: Sync version from release tag
-        shell: bash
         env:
           RELEASE_TAG: ${{ github.event.inputs.tag || github.ref_name }}
-        run: |
-          node -e '
-            const fs = require("fs");
-            const raw = (process.env.RELEASE_TAG || "").trim();
-            const ver = raw.replace(/^[vV]/, "");
-            if (!/^\d+\.\d+\.\d+([-.][0-9A-Za-z.-]+)?$/.test(ver)) {
-              console.log("Skip version sync: non-semver tag:", raw);
-              process.exit(0);
-            }
-            const pkg = JSON.parse(fs.readFileSync("package.json", "utf8"));
-            pkg.version = ver;
-            fs.writeFileSync("package.json", JSON.stringify(pkg, null, 2) + "\n");
+        run: node scripts/sync-version.mjs
 
-            const conf = JSON.parse(fs.readFileSync("src-tauri/tauri.conf.json", "utf8"));
-            conf.version = ver;
-            fs.writeFileSync("src-tauri/tauri.conf.json", JSON.stringify(conf, null, 2) + "\n");
-
-            const cargo = fs.readFileSync("src-tauri/Cargo.toml", "utf8");
-            const nextCargo = cargo.replace(/^version\s*=\s*"[^"]*"/m, `version = "${ver}"`);
-            fs.writeFileSync("src-tauri/Cargo.toml", nextCargo);
-            console.log("Synced version to", ver);
-          '
-
-      - name: Install frontend dependencies (with retry)
-        shell: bash
-        run: |
-          for i in 1 2 3; do
-            npm install --legacy-peer-deps --no-audit --no-fund && exit 0
-            echo "npm install failed (attempt $i), retrying in 10s..."
-            sleep 10
-          done
-          exit 1
+      - name: Install frontend dependencies
+        run: npm install --legacy-peer-deps --no-audit --no-fund
 
       - name: Download and bundle sing-box core
-        shell: bash
-        run: |
-          set -euo pipefail
-          VER="${SING_BOX_VERSION}"
-          ARCH="${{ matrix.singbox_arch }}"
-          EXT="${{ matrix.singbox_ext }}"
-          PKG="sing-box-${VER}-${ARCH}"
-          URL="https://github.com/SagerNet/sing-box/releases/download/v${VER}/${PKG}.${EXT}"
-          TMP_DIR="$(mktemp -d)"
-          echo "Downloading ${URL}"
-          curl -fL --retry 5 --retry-delay 5 --retry-all-errors --connect-timeout 30 --max-time 180 "${URL}" -o "${TMP_DIR}/singbox.${EXT}"
-          mkdir -p src-tauri/resources
-          if [ "${EXT}" = "zip" ]; then
-            unzip -q "${TMP_DIR}/singbox.zip" -d "${TMP_DIR}"
-            cp "${TMP_DIR}/${PKG}/sing-box.exe" src-tauri/resources/sing-box.exe
-          else
-            tar -xzf "${TMP_DIR}/singbox.tar.gz" -C "${TMP_DIR}"
-            cp "${TMP_DIR}/${PKG}/sing-box" src-tauri/resources/sing-box
-            chmod +x src-tauri/resources/sing-box
-          fi
-          rm -rf "${TMP_DIR}"
-          ls -lh src-tauri/resources/
+        env:
+          SING_BOX_ARCH: ${{ matrix.singbox_arch }}
+          SING_BOX_EXT: ${{ matrix.singbox_ext }}
+        run: node scripts/download-singbox.mjs
 
       - name: Generate desktop app icons from SVG
-        shell: bash
-        run: |
-          for i in 1 2 3; do
-            npx --yes @tauri-apps/cli@2 icon src-tauri/icons/icon.svg -o src-tauri/icons && exit 0
-            echo "icon generation failed (attempt $i), retrying in 10s..."
-            sleep 10
-          done
-          exit 1
+        run: npx --yes @tauri-apps/cli@2 icon src-tauri/icons/icon.svg -o src-tauri/icons
 
       - name: Build Tauri application and upload Release
         uses: tauri-apps/tauri-action@v0
