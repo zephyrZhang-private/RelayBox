@@ -53,9 +53,34 @@ export function ChainBuilderPage({
   const [newRulePattern, setNewRulePattern] = useState('');
   const [newRuleAction, setNewRuleAction] = useState<RouteRule['action']>('chain');
   const [newRuleTarget, setNewRuleTarget] = useState(activeChainId);
+  const [showAdvancedFailover, setShowAdvancedFailover] = useState(false);
 
-  const chain = chains.find((c) => c.id === editingChainId) || chains[0];
+  const chain = chains.find((c) => c.id === editingChainId) || chains[0] || null;
   const nodeMap = new Map(nodes.map((n) => [n.id, n]));
+
+  if (!chain) {
+    return (
+      <section className="surface-panel p-10 text-center space-y-4">
+        <h2 className="text-base font-semibold text-slate-900 dark:text-slate-100">
+          暂无代理链路
+        </h2>
+        <p className="text-xs text-slate-500 dark:text-slate-400">
+          {nodes.length === 0
+            ? '请先前往「节点与订阅」添加至少一个节点，再创建链式路由。'
+            : `点击下方按钮基于你的 ${nodes.length} 个节点创建新链路。`}
+        </p>
+        <button
+          type="button"
+          onClick={onCreateChain}
+          disabled={nodes.length === 0}
+          className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium rounded-lg bg-blue-600 hover:bg-blue-500 text-white disabled:opacity-50"
+        >
+          <Plus className="w-3.5 h-3.5" />
+          <span>新建链路</span>
+        </button>
+      </section>
+    );
+  }
 
   // Validate chain integrity
   const warnings: string[] = [];
@@ -211,12 +236,25 @@ export function ChainBuilderPage({
               <span>删除</span>
             </button>
           )}
+          <button
+            type="button"
+            onClick={() => setShowAdvancedFailover((v) => !v)}
+            className={`px-3 py-1.5 rounded-lg text-xs font-medium border transition-colors whitespace-nowrap ${
+              showAdvancedFailover
+                ? 'border-blue-500/50 text-blue-600 dark:text-blue-400 bg-blue-500/10'
+                : 'border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 bg-white dark:bg-[#111827] hover:bg-slate-50 dark:hover:bg-slate-800'
+            }`}
+          >
+            {showAdvancedFailover ? '收起高级参数' : '高级故障转移'}
+          </button>
         </div>
       </div>
 
       <div className="grid grid-cols-1 xl:grid-cols-12 gap-5 items-start">
         {/* Left: Multi-hop sequence builder */}
-        <section className="xl:col-span-8 rounded-xl bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 p-5 space-y-5">
+        <section
+          className={`${showAdvancedFailover ? 'xl:col-span-8' : 'xl:col-span-12'} rounded-xl bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 p-5 space-y-5`}
+        >
           <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
             <div>
               <label className="block text-xs font-medium text-slate-500 dark:text-slate-400 mb-1.5">
@@ -476,7 +514,8 @@ export function ChainBuilderPage({
           </button>
         </section>
 
-        {/* Right: Failover Policy Editor */}
+        {/* Right: Failover Policy Editor (collapsed by default for simplicity) */}
+        {showAdvancedFailover && (
         <section className="xl:col-span-4 rounded-xl bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 p-5 space-y-4">
           <div className="flex items-center justify-between">
             <div>
@@ -484,7 +523,7 @@ export function ChainBuilderPage({
                 自动故障转移策略
               </h3>
               <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
-                与导出 Rust `chain_monitor.rs` 参数实时同步
+                仅在多跳或有备用节点时生效
               </p>
             </div>
             <label className="relative inline-flex items-center cursor-pointer shrink-0">
@@ -616,6 +655,7 @@ export function ChainBuilderPage({
             </label>
           </div>
         </section>
+        )}
       </div>
 
       {/* Split Routing Rules */}

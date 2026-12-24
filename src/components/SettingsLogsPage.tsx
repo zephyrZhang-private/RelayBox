@@ -1,14 +1,57 @@
-import { useMemo, useState } from 'react';
-import { Download, RotateCcw, Search, Trash2 } from 'lucide-react';
+import { useMemo, useRef, useState } from 'react';
+import { Download, ExternalLink, RefreshCw, Search, Trash2, Upload } from 'lucide-react';
 import { ClientSettings, LogEntry, LogLevel } from '../types/proxy';
+
+const CURRENT_APP_VERSION = '0.1.0';
+
+interface ReleaseCheckResult {
+  current_version: string;
+  latest_version: string;
+  has_update: boolean;
+  release_url: string;
+  download_url: string | null;
+  asset_name: string | null;
+  notes: string | null;
+  published_at: string | null;
+}
+
+function isValidRepo(repo: string): boolean {
+  const parts = repo.split('/');
+  if (parts.length !== 2) return false;
+  return parts.every(
+    (p) => p.length > 0 && p.length <= 100 && /^[\w.-]+$/.test(p),
+  );
+}
+
+function parseSemver(v: string): number[] {
+  return v
+    .replace(/^[vV]/, '')
+    .split('.')
+    .map((s) => {
+      const m = s.match(/^\d+/);
+      return m ? Number(m[0]) : 0;
+    });
+}
+
+function isNewerVersion(latest: string, current: string): boolean {
+  const a = parseSemver(latest);
+  const b = parseSemver(current);
+  const maxLen = Math.max(a.length, b.length);
+  for (let i = 0; i < maxLen; i += 1) {
+    const av = a[i] ?? 0;
+    const bv = b[i] ?? 0;
+    if (av !== bv) return av > bv;
+  }
+  return false;
+}
 
 interface SettingsLogsPageProps {
   logs: LogEntry[];
   settings: ClientSettings;
   onUpdateSettings: (next: ClientSettings) => void;
   onClearLogs: () => void;
-  onResetDemoData: () => void;
   onExportBackup: () => void;
+  onImportBackup: (rawJson: string) => void;
 }
 
 const LEVEL_LABELS: Record<LogLevel, string> = {
@@ -23,11 +66,104 @@ export function SettingsLogsPage({
   settings,
   onUpdateSettings,
   onClearLogs,
-  onResetDemoData,
   onExportBackup,
+  onImportBackup,
 }: SettingsLogsPageProps) {
+  const backupFileRef = useRef<HTMLInputElement | null>(null);
   const [levelFilter, setLevelFilter] = useState<'all' | LogLevel>('all');
   const [logQuery, setLogQuery] = useState('');
+  const [checkingUpdate, setCheckingUpdate] = useState(false);
+  const [updateStatus, setUpdateStatus] = useState<string | null>(null);
+  const [releaseResult, setReleaseResult] = useState<ReleaseCheckResult | null>(null);
+
+  const getTauriInvoke = () =>
+    (
+      window as unknown as {
+        __TAURI_INTERNALS__?: {
+          invoke: <T>(cmd: string, args?: Record<string, unknown>) => Promise<T>;
+        };
+      }
+    ).__TAURI_INTERNALS__?.invoke;
+
+  const isDesktopApp = Boolean(getTauriInvoke());
+
+  const handleCheckUpdate = async () => {
+    const repo = (settings.githubRepo || '').trim().replace(/^\/+|\/+$/g, '');
+    setReleaseResult(null);
+
+    if (!isValidRepo(repo)) {
+      setUpdateStatus('请先填写正确的 GitHub 仓库（格式：用户名/仓库名，例如 yourname/RelayBox）。');
+      return;
+    }
+
+    setCheckingUpdate(true);
+    setUpdateStatus(null);
+    try {
+      const invoke = getTauriInvoke();
+      let result: ReleaseCheckResult;
+
+      if (invoke) {
+        result = await invoke<ReleaseCheckResult>('check_github_release', { repo });
+      } else {
+        const resp = await fetch(`https://api.github.com/repos/${repo}/releases/latest`, {
+          headers: { Accept: 'application/vnd.github+json' },
+        });
+        if (!resp.ok) {
+          throw new Error(`未找到可用 Release（HTTP ${resp.status}）`);
+        }
+        const data = (await resp.json()) as {
+          tag_name: string;
+          html_url: string;
+          body?: string | null;
+          published_at?: string | null;
+          assets?: Array<{ name: string; browser_download_url: string }>;
+        };
+        const assets = data.assets || [];
+        const preferred =
+          settings.platform === 'windows'
+            ? assets.find((a) => a.name.endsWith('.exe')) ||
+              assets.find((a) => a.name.endsWith('.msi'))
+            : assets.find((a) => a.name.endsWith('.dmg'));
+
+        result = {
+          current_version: CURRENT_APP_VERSION,
+          latest_version: data.tag_name,
+          has_update: isNewerVersion(data.tag_name, CURRENT_APP_VERSION),
+          release_url: data.html_url,
+          download_url: preferred?.browser_download_url ?? null,
+          asset_name: preferred?.name ?? null,
+          notes: data.body ?? null,
+          published_at: data.published_at ?? null,
+        };
+      }
+
+      setReleaseResult(result);
+      if (result.has_update) {
+        const pkgHint = result.asset_name ? `（匹配安装包：${result.asset_name}）` : '';
+        setUpdateStatus(
+          `发现新版本 ${result.latest_version}（当前 v${result.current_version}）${pkgHint}，点击右侧按钮前往下载。`,
+        );
+      } else {
+        setUpdateStatus(
+          `当前 v${result.current_version} 已是最新版本（远端最新：${result.latest_version}）。`,
+        );
+      }
+    } catch (err) {
+      setUpdateStatus(err instanceof Error ? err.message : String(err));
+    } finally {
+      setCheckingUpdate(false);
+    }
+  };
+
+  const handleOpenDownload = async (url: string) => {
+    const invoke = getTauriInvoke();
+    if (!invoke || !url.startsWith('https://')) return;
+    try {
+      await invoke('open_external_url', { url });
+    } catch (err) {
+      setUpdateStatus(err instanceof Error ? err.message : String(err));
+    }
+  };
 
   const filteredLogs = useMemo(() => {
     const q = logQuery.trim().toLowerCase();
@@ -74,7 +210,33 @@ export function SettingsLogsPage({
               适配 Windows (WinTUN) 与 macOS (utun) 的系统代理、TUN 虚拟网卡与探测配置。
             </p>
           </div>
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
+            <input
+              ref={backupFileRef}
+              type="file"
+              accept="application/json,.json"
+              onChange={(e) => {
+                const file = e.target.files?.[0];
+                if (!file) return;
+                const reader = new FileReader();
+                reader.onload = () => {
+                  if (typeof reader.result === 'string') {
+                    onImportBackup(reader.result);
+                  }
+                };
+                reader.readAsText(file);
+                e.target.value = '';
+              }}
+              className="hidden"
+            />
+            <button
+              type="button"
+              onClick={() => backupFileRef.current?.click()}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 whitespace-nowrap"
+            >
+              <Upload className="w-3.5 h-3.5" />
+              <span>导入备份</span>
+            </button>
             <button
               type="button"
               onClick={onExportBackup}
@@ -82,14 +244,6 @@ export function SettingsLogsPage({
             >
               <Download className="w-3.5 h-3.5" />
               <span>导出备份</span>
-            </button>
-            <button
-              type="button"
-              onClick={onResetDemoData}
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 whitespace-nowrap"
-            >
-              <RotateCcw className="w-3.5 h-3.5" />
-              <span>恢复默认数据</span>
             </button>
           </div>
         </div>
@@ -177,7 +331,7 @@ export function SettingsLogsPage({
 
           <div>
             <label className="block text-xs text-slate-500 dark:text-slate-400 mb-1.5">
-              本地 Mixed 入站端口
+              本机代理监听端口 (HTTP / SOCKS5)
             </label>
             <input
               type="number"
@@ -187,6 +341,9 @@ export function SettingsLogsPage({
               }
               className="w-full px-3 py-2 text-xs font-mono rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-[#0B0F17] text-slate-900 dark:text-slate-100"
             />
+            <p className="mt-1 text-[11px] text-slate-500 dark:text-slate-400">
+              供本机软件连接 127.0.0.1:{settings.mixedPort} 使用；与远程节点端口无关。
+            </p>
           </div>
 
           <div>
@@ -286,6 +443,94 @@ export function SettingsLogsPage({
             />
             <span>开机自动启动并恢复上次链路</span>
           </label>
+        </div>
+
+        {/* Keyless GitHub Releases Update Checker */}
+        <div className="pt-4 border-t border-slate-100 dark:border-white/[0.06] space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="space-y-0.5 min-w-0">
+              <div className="text-xs font-medium text-slate-900 dark:text-slate-100">
+                版本更新检查（免私钥 · GitHub Releases）
+              </div>
+              <div className="text-[11.5px] text-slate-500 dark:text-slate-400">
+                {updateStatus ||
+                  `当前版本 v${CURRENT_APP_VERSION} · 无需配置签名私钥，直接查询 GitHub Releases 最新版本并跳转下载。`}
+              </div>
+            </div>
+
+            <div className="flex items-center gap-2 shrink-0">
+              {releaseResult?.has_update && (() => {
+                const targetUrl = releaseResult.download_url || releaseResult.release_url;
+                if (!targetUrl.startsWith('https://')) return null;
+                return isDesktopApp ? (
+                  <button
+                    type="button"
+                    onClick={() => handleOpenDownload(targetUrl)}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white whitespace-nowrap shrink-0"
+                  >
+                    <ExternalLink className="w-3.5 h-3.5" />
+                    <span>前往下载 {releaseResult.latest_version}</span>
+                  </button>
+                ) : (
+                  <a
+                    href={targetUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white whitespace-nowrap shrink-0"
+                  >
+                    <ExternalLink className="w-3.5 h-3.5" />
+                    <span>前往下载 {releaseResult.latest_version}</span>
+                  </a>
+                );
+              })()}
+              <button
+                type="button"
+                onClick={handleCheckUpdate}
+                disabled={checkingUpdate}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg border border-slate-200 dark:border-white/[0.08] text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-white/[0.06] disabled:opacity-60 whitespace-nowrap shrink-0"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${checkingUpdate ? 'animate-spin' : ''}`} />
+                <span>{checkingUpdate ? '检查中...' : '检查更新'}</span>
+              </button>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-3">
+            <label className="text-[11.5px] text-slate-500 dark:text-slate-400 whitespace-nowrap">
+              GitHub 仓库 (用户名/仓库名)
+            </label>
+            <input
+              type="text"
+              value={settings.githubRepo || ''}
+              onChange={(e) =>
+                onUpdateSettings({ ...settings, githubRepo: e.target.value.trim() })
+              }
+              placeholder="yourname/RelayBox"
+              className="flex-1 min-w-[200px] max-w-xs px-3 py-1.5 text-xs font-mono rounded-lg border border-slate-200 dark:border-white/[0.08] bg-slate-50 dark:bg-[#0B0F17] text-slate-900 dark:text-slate-100"
+            />
+            {releaseResult && !releaseResult.has_update && releaseResult.release_url.startsWith('https://') && (
+              isDesktopApp ? (
+                <button
+                  type="button"
+                  onClick={() => handleOpenDownload(releaseResult.release_url)}
+                  className="inline-flex items-center gap-1 text-[11.5px] text-blue-600 dark:text-blue-400 hover:underline whitespace-nowrap shrink-0"
+                >
+                  <ExternalLink className="w-3 h-3" />
+                  <span>查看发布页</span>
+                </button>
+              ) : (
+                <a
+                  href={releaseResult.release_url}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="inline-flex items-center gap-1 text-[11.5px] text-blue-600 dark:text-blue-400 hover:underline whitespace-nowrap shrink-0"
+                >
+                  <ExternalLink className="w-3 h-3" />
+                  <span>查看发布页</span>
+                </a>
+              )
+            )}
+          </div>
         </div>
       </section>
 

@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useMemo, useRef, useState } from 'react';
 import {
   Download,
   Gauge,
@@ -6,6 +6,7 @@ import {
   RefreshCw,
   Search,
   Trash2,
+  Upload,
   X,
   Zap,
 } from 'lucide-react';
@@ -25,6 +26,7 @@ import {
   nowTimeStr,
 } from '../utils/format';
 import { SAMPLE_SUBSCRIPTION_PRESETS, parseSubscriptionPayload } from '../utils/parser';
+import { isUnprobedNode } from '../utils/demoDetect';
 
 interface NodesPageProps {
   nodes: ProxyNode[];
@@ -36,6 +38,8 @@ interface NodesPageProps {
   onImportSubscription: (sub: SubscriptionSource, newNodes: ProxyNode[]) => void;
   onSyncSubscription: (subId: string) => void;
   onDeleteSubscription: (subId: string) => void;
+  onExportBackup: () => void;
+  onImportBackup: (rawJson: string) => void;
   onAddNode: (node: ProxyNode) => void;
   onDeleteNode: (nodeId: string) => void;
 }
@@ -50,13 +54,16 @@ export function NodesPage({
   onImportSubscription,
   onSyncSubscription,
   onDeleteSubscription,
+  onExportBackup,
+  onImportBackup,
   onAddNode,
   onDeleteNode,
 }: NodesPageProps) {
   const [search, setSearch] = useState('');
   const [protocolFilter, setProtocolFilter] = useState<'all' | ProtocolType>('all');
   const [statusFilter, setStatusFilter] = useState<'all' | 'online' | 'degraded' | 'offline'>('all');
-  const [sortBy, setSortBy] = useState<'latency' | 'name' | 'bandwidth'>('latency');
+  const [sortBy, setSortBy] = useState<'latency' | 'name'>('name');
+  const backupInputRef = useRef<HTMLInputElement | null>(null);
 
   // Import Subscription modal state
   const [importOpen, setImportOpen] = useState(false);
@@ -96,12 +103,24 @@ export function NodesPage({
 
     return [...list].sort((a, b) => {
       if (sortBy === 'name') return a.name.localeCompare(b.name, 'zh-CN');
-      if (sortBy === 'bandwidth') return b.bandwidthUsedGb - a.bandwidthUsedGb;
       const la = a.latencyMs ?? 99999;
       const lb = b.latencyMs ?? 99999;
       return la - lb;
     });
   }, [nodes, search, protocolFilter, statusFilter, sortBy]);
+
+  const handleBackupFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    const reader = new FileReader();
+    reader.onload = () => {
+      if (typeof reader.result === 'string') {
+        onImportBackup(reader.result);
+      }
+    };
+    reader.readAsText(file);
+    e.target.value = '';
+  };
 
   const handleImportSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -213,17 +232,21 @@ export function NodesPage({
       port,
       transport,
       encryption: manualEncryption,
-      uuidOrKey: manualKey.trim() || crypto.randomUUID(),
-      muxEnabled: !['hysteria2', 'tuic', 'wireguard'].includes(manualProtocol),
-      udpSupported: true,
-      latencyMs: Math.round(25 + Math.random() * 80),
-      jitterMs: Number((1.4 + Math.random() * 2.5).toFixed(1)),
+      uuidOrKey:
+        manualProtocol === 'socks' || manualProtocol === 'http'
+          ? manualKey.trim()
+          : manualKey.trim() || crypto.randomUUID(),
+      muxEnabled: !['hysteria2', 'tuic', 'wireguard', 'socks', 'http'].includes(manualProtocol),
+      udpSupported: manualProtocol !== 'http',
+      latencyMs: null,
+      jitterMs: 0,
       lossPercent: 0,
       status: 'online',
       lastCheckedAt: nowTimeStr(),
       bandwidthUsedGb: 0,
       keepAliveMs: 3200,
       consecutiveFailures: 0,
+      isDemo: false,
     });
     setAddNodeOpen(false);
     setManualName('');
@@ -244,7 +267,30 @@ export function NodesPage({
               支持一键解析 VLESS、VMess、Trojan、SS-2022、Hysteria2、TUIC、Base64 与 sing-box JSON。
             </p>
           </div>
-          <div className="flex items-center gap-2 shrink-0">
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            <input
+              ref={backupInputRef}
+              type="file"
+              accept="application/json,.json"
+              onChange={handleBackupFileChange}
+              className="hidden"
+            />
+            <button
+              type="button"
+              onClick={() => backupInputRef.current?.click()}
+              className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium rounded-lg border border-slate-200 dark:border-white/[0.08] bg-white dark:bg-[#111827] text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-white/[0.06] whitespace-nowrap"
+            >
+              <Upload className="w-3.5 h-3.5" />
+              <span>导入备份</span>
+            </button>
+            <button
+              type="button"
+              onClick={onExportBackup}
+              className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium rounded-lg border border-slate-200 dark:border-white/[0.08] bg-white dark:bg-[#111827] text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-white/[0.06] whitespace-nowrap"
+            >
+              <Download className="w-3.5 h-3.5" />
+              <span>导出备份</span>
+            </button>
             <button
               type="button"
               onClick={() => setAddNodeOpen(true)}
@@ -264,6 +310,7 @@ export function NodesPage({
           </div>
         </div>
 
+        {subscriptions.length > 0 && (
         <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4">
           {subscriptions.map((sub) => {
             const pct = sub.totalGb > 0 ? Math.min(100, (sub.usedGb / sub.totalGb) * 100) : 0;
@@ -323,6 +370,7 @@ export function NodesPage({
             );
           })}
         </div>
+        )}
       </section>
 
       {/* Node Inventory Table */}
@@ -361,19 +409,18 @@ export function NodesPage({
               className="px-2.5 py-1.5 text-xs rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-[#0B0F17] text-slate-700 dark:text-slate-200"
             >
               <option value="all">全部状态</option>
-              <option value="online">在线</option>
-              <option value="degraded">高抖动降级</option>
-              <option value="offline">超时离线</option>
+              <option value="online">已保存 / 在线</option>
+              <option value="degraded">高抖动</option>
+              <option value="offline">离线</option>
             </select>
 
             <select
               value={sortBy}
-              onChange={(e) => setSortBy(e.target.value as 'latency' | 'name' | 'bandwidth')}
+              onChange={(e) => setSortBy(e.target.value as 'latency' | 'name')}
               className="px-2.5 py-1.5 text-xs rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-[#0B0F17] text-slate-700 dark:text-slate-200"
             >
-              <option value="latency">按延迟排序</option>
               <option value="name">按名称排序</option>
-              <option value="bandwidth">按流量排序</option>
+              <option value="latency">按延迟排序</option>
             </select>
           </div>
 
@@ -389,100 +436,70 @@ export function NodesPage({
         </div>
 
         <div className="overflow-x-auto">
-          <table className="w-full text-left border-collapse min-w-[780px]">
+          <table className="w-full text-left border-collapse min-w-[620px]">
             <thead>
               <tr className="border-b border-slate-200 dark:border-slate-800 text-[11px] font-medium text-slate-500 dark:text-slate-400">
                 <th className="py-2.5 pr-4">节点名称</th>
-                <th className="py-2.5 pr-4">协议 / 加密层</th>
-                <th className="py-2.5 pr-4">地址与端口</th>
-                <th className="py-2.5 pr-4">状态</th>
-                <th className="py-2.5 pr-4 text-right">延迟 (RTT)</th>
-                <th className="py-2.5 pr-4 text-right">抖动 / 丢包</th>
-                <th className="py-2.5 pr-4 text-right">累计流量</th>
+                <th className="py-2.5 pr-4">协议与地址</th>
+                <th className="py-2.5 pr-4 text-right">状态 / 延迟</th>
                 <th className="py-2.5 text-right">操作</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-100 dark:divide-slate-800/70 text-xs">
               {filteredNodes.length === 0 ? (
                 <tr>
-                  <td colSpan={8} className="py-10 text-center text-slate-500 dark:text-slate-400">
-                    未找到匹配的节点，请调整筛选条件或一键导入订阅。
+                  <td colSpan={4} className="py-12 text-center text-slate-500 dark:text-slate-400 space-y-2">
+                    <div>{nodes.length === 0 ? '暂无节点，点击右上角「手动添加节点」或「一键导入订阅」。' : '未找到匹配的节点，请调整筛选条件。'}</div>
                   </td>
                 </tr>
               ) : (
                 filteredNodes.map((node) => {
+                  const unprobed = isUnprobedNode(node);
                   const tone = latencyTone(node.latencyMs);
                   return (
                     <tr
                       key={node.id}
-                      className="h-11 hover:bg-slate-50 dark:hover:bg-slate-800/40 transition-colors"
+                      className="h-12 hover:bg-slate-50 dark:hover:bg-slate-800/40 transition-colors"
                     >
                       <td className="py-2.5 pr-4">
                         <div className="font-medium text-slate-900 dark:text-slate-100 whitespace-nowrap">
                           {node.name}
                         </div>
-                        <div className="text-[11px] text-slate-500 dark:text-slate-400">
-                          {node.region} · 更新 {node.lastCheckedAt}
+                        <div className="text-[11px] text-slate-500 dark:text-slate-400 whitespace-nowrap">
+                          {node.region} · {ENCRYPTION_LABELS[node.encryption]}
                         </div>
                       </td>
                       <td className="py-2.5 pr-4 whitespace-nowrap">
-                        <span className="font-mono text-slate-800 dark:text-slate-200">
+                        <div className="font-mono text-slate-800 dark:text-slate-200">
                           {PROTOCOL_LABELS[node.protocol]}
-                        </span>
-                        <span className="text-slate-400 mx-1.5">·</span>
-                        <span className="text-slate-500 dark:text-slate-400">
-                          {ENCRYPTION_LABELS[node.encryption]}
-                        </span>
-                      </td>
-                      <td className="py-2.5 pr-4 font-mono text-[11px] text-slate-500 dark:text-slate-400 whitespace-nowrap">
-                        {node.server}:{node.port}
-                      </td>
-                      <td className="py-2.5 pr-4 whitespace-nowrap">
-                        <span
-                          className={
-                            node.status === 'online'
-                              ? 'text-emerald-600 dark:text-emerald-400'
-                              : node.status === 'degraded'
-                                ? 'text-amber-600 dark:text-amber-400'
-                                : node.status === 'probing'
-                                  ? 'text-blue-600 dark:text-blue-400'
-                                  : 'text-red-600 dark:text-red-400'
-                          }
-                        >
-                          {node.status === 'online'
-                            ? '在线'
-                            : node.status === 'degraded'
-                              ? '高抖动'
-                              : node.status === 'probing'
-                                ? '测速中'
-                                : node.simulatedFault
-                                  ? '已注入故障'
-                                  : '超时离线'}
-                        </span>
+                        </div>
+                        <div className="font-mono text-[11px] text-slate-500 dark:text-slate-400">
+                          {node.server}:{node.port}
+                        </div>
                       </td>
                       <td
                         className={`py-2.5 pr-4 text-right font-mono tabular-nums whitespace-nowrap ${
-                          tone === 'good'
-                            ? 'text-emerald-600 dark:text-emerald-400'
-                            : tone === 'warn'
-                              ? 'text-amber-600 dark:text-amber-400'
-                              : 'text-red-600 dark:text-red-400'
+                          unprobed
+                            ? 'text-slate-500 dark:text-slate-400'
+                            : tone === 'good'
+                              ? 'text-emerald-600 dark:text-emerald-400'
+                              : tone === 'warn'
+                                ? 'text-amber-600 dark:text-amber-400'
+                                : 'text-red-600 dark:text-red-400'
                         }`}
                       >
-                        {formatLatency(node.latencyMs)}
-                      </td>
-                      <td className="py-2.5 pr-4 text-right font-mono tabular-nums text-slate-500 dark:text-slate-400 whitespace-nowrap">
-                        {node.jitterMs.toFixed(1)}ms / {node.lossPercent.toFixed(1)}%
-                      </td>
-                      <td className="py-2.5 pr-4 text-right font-mono tabular-nums text-slate-700 dark:text-slate-300 whitespace-nowrap">
-                        {formatBytesGb(node.bandwidthUsedGb)}
+                        {unprobed
+                          ? '待实测'
+                          : node.simulatedFault
+                            ? '已标记故障'
+                            : formatLatency(node.latencyMs)}
                       </td>
                       <td className="py-2.5 text-right whitespace-nowrap">
                         <div className="inline-flex items-center gap-1">
                           <button
                             type="button"
                             onClick={() => onProbeNode(node.id)}
-                            title="单点测速"
+                            title="测速"
                             className="p-1.5 rounded text-slate-500 hover:text-blue-600 dark:hover:text-blue-400"
                           >
                             <Gauge className="w-3.5 h-3.5" />
@@ -666,6 +683,40 @@ export function NodesPage({
               </button>
             </div>
 
+            <div className="flex flex-wrap items-center gap-2 text-[11px]">
+              <span className="text-slate-500 dark:text-slate-400">快捷填入本机其他软件代理：</span>
+              <button
+                type="button"
+                onClick={() => {
+                  setManualName('本机 SOCKS5 前置');
+                  setManualRegion('本机');
+                  setManualServer('127.0.0.1');
+                  setManualPort('7890');
+                  setManualProtocol('socks');
+                  setManualEncryption('none');
+                  setManualKey('');
+                }}
+                className="px-2 py-1 rounded border border-slate-200 dark:border-white/[0.1] text-slate-700 dark:text-slate-200 hover:border-blue-500"
+              >
+                127.0.0.1:7890 (SOCKS5)
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setManualName('本机 HTTP 前置');
+                  setManualRegion('本机');
+                  setManualServer('127.0.0.1');
+                  setManualPort('7890');
+                  setManualProtocol('http');
+                  setManualEncryption('none');
+                  setManualKey('');
+                }}
+                className="px-2 py-1 rounded border border-slate-200 dark:border-white/[0.1] text-slate-700 dark:text-slate-200 hover:border-blue-500"
+              >
+                127.0.0.1:7890 (HTTP)
+              </button>
+            </div>
+
             <form onSubmit={handleManualNodeSubmit} className="space-y-3.5">
               <div className="grid grid-cols-2 gap-3">
                 <div>
@@ -759,12 +810,17 @@ export function NodesPage({
 
               <div>
                 <label className="block text-xs text-slate-500 dark:text-slate-400 mb-1">
-                  UUID / 密码 / 密钥（留空自动生成占位）
+                  {manualProtocol === 'socks' || manualProtocol === 'http'
+                    ? '认证信息（可选，格式 user:password，无认证留空）'
+                    : 'UUID / 密码 / 密钥（留空自动生成占位）'}
                 </label>
                 <input
                   type="text"
                   value={manualKey}
                   onChange={(e) => setManualKey(e.target.value)}
+                  placeholder={
+                    manualProtocol === 'socks' || manualProtocol === 'http' ? '留空表示免认证' : ''
+                  }
                   className="w-full px-3 py-2 text-xs font-mono rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-[#0B0F17] text-slate-900 dark:text-slate-100"
                 />
               </div>

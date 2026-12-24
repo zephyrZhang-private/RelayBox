@@ -89,6 +89,27 @@ function buildNodeOutbound(
         server_name: node.sni || node.server,
       };
       break;
+    case 'socks':
+      base.version = '5';
+      if (node.uuidOrKey && node.uuidOrKey.includes(':')) {
+        const idx = node.uuidOrKey.indexOf(':');
+        base.username = node.uuidOrKey.slice(0, idx);
+        base.password = node.uuidOrKey.slice(idx + 1);
+      }
+      break;
+    case 'http':
+      if (node.uuidOrKey && node.uuidOrKey.includes(':')) {
+        const idx = node.uuidOrKey.indexOf(':');
+        base.username = node.uuidOrKey.slice(0, idx);
+        base.password = node.uuidOrKey.slice(idx + 1);
+      }
+      if (node.encryption === 'tls13') {
+        base.tls = {
+          enabled: true,
+          server_name: node.sni || node.server,
+        };
+      }
+      break;
   }
 
   if (node.transport === 'grpc') {

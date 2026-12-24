@@ -5,7 +5,9 @@ export type ProtocolType =
   | 'hysteria2'
   | 'tuic'
   | 'wireguard'
-  | 'vmess';
+  | 'vmess'
+  | 'socks'
+  | 'http';
 
 export type TransportType = 'tcp' | 'ws' | 'grpc' | 'h2' | 'quic' | 'udp';
 
@@ -15,7 +17,8 @@ export type EncryptionLayer =
   | 'shadowtls_v3'
   | 'ss2022_aes_256'
   | 'chacha20_poly1305'
-  | 'wireguard_noise';
+  | 'wireguard_noise'
+  | 'none';
 
 export type HopRole = 'entry' | 'relay' | 'exit';
 
@@ -53,6 +56,8 @@ export interface ProxyNode {
   consecutiveFailures: number;
   /** Manually injected fault flag for live failover simulation */
   simulatedFault?: boolean;
+  /** True for built-in placeholder nodes that cannot be connected to */
+  isDemo?: boolean;
 }
 
 export interface ChainHop {
@@ -83,6 +88,7 @@ export interface ProxyChain {
   hops: ChainHop[];
   failover: FailoverPolicy;
   updatedAt: string;
+  isDemo?: boolean;
 }
 
 export interface SubscriptionSource {
@@ -96,6 +102,7 @@ export interface SubscriptionSource {
   usedGb: number;
   totalGb: number;
   expiresAt?: string;
+  isDemo?: boolean;
 }
 
 export interface RouteRule {
@@ -144,6 +151,7 @@ export interface ClientSettings {
   probeConcurrency: number;
   autoStart: boolean;
   systemProxy: boolean;
+  githubRepo?: string;
 }
 
-export type NavSection = 'overview' | 'chains' | 'nodes' | 'config' | 'settings';
+export type NavSection = 'overview' | 'chains' | 'nodes' | 'config' | 'guide' | 'settings';

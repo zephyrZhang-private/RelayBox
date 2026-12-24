@@ -10,6 +10,7 @@ import {
 } from 'lucide-react';
 import { ClientSettings, ProxyChain, ProxyNode } from '../types/proxy';
 import { ENCRYPTION_LABELS, PROTOCOL_LABELS, ROLE_LABELS, formatLatency } from '../utils/format';
+import { isUnprobedNode } from '../utils/demoDetect';
 
 interface TopologyViewProps {
   chain: ProxyChain;
@@ -45,7 +46,9 @@ export function TopologyView({
     const activeNode = nodeMap.get(hop.activeNodeId) || nodeMap.get(hop.nodeId);
     const isSwitchedToBackup = hop.activeNodeId !== hop.nodeId;
     const nodeLatency = activeNode?.latencyMs ?? null;
-    const isOffline = !activeNode || activeNode.status === 'offline' || nodeLatency === null;
+    const isUnprobed = activeNode ? isUnprobedNode(activeNode) : false;
+    const isOffline =
+      !activeNode || activeNode.status === 'offline' || (nodeLatency === null && !isUnprobed);
     const isDegraded = activeNode?.status === 'degraded';
 
     const hopUpstreamReady = connected ? upstreamOk : false;
@@ -64,8 +67,9 @@ export function TopologyView({
       activeNode,
       isSwitchedToBackup,
       nodeLatency,
-      cumulativeMs: isOffline || !hopUpstreamReady ? null : cumulativeMs,
+      cumulativeMs: isOffline || !hopUpstreamReady || nodeLatency === null ? null : cumulativeMs,
       isOffline,
+      isUnprobed,
       isDegraded,
       hopUpstreamReady,
       backupCount: hop.backupNodeIds.length,
@@ -112,16 +116,18 @@ export function TopologyView({
             <div className="flex items-center">
               <div className="w-full rounded-xl bg-white dark:bg-[#121824] border border-slate-200/90 dark:border-white/[0.08] p-4 shadow-xs dark:shadow-[inset_0_1px_0_rgba(255,255,255,0.04)]">
                 <div className="flex items-center justify-between text-xs text-slate-500 dark:text-slate-400 mb-2.5">
-                  <span>本地入站</span>
+                  <span>本机入口</span>
                   <span className="flex h-6 w-6 items-center justify-center rounded-md bg-slate-100 dark:bg-white/[0.05] text-slate-500 dark:text-slate-300">
                     <Laptop className="w-3.5 h-3.5" />
                   </span>
                 </div>
                 <div className="text-[13.5px] font-semibold text-slate-900 dark:text-slate-100 truncate">
-                  {settings.platform === 'macos' ? 'macOS 客户端' : 'Windows 客户端'}
+                  {settings.platform === 'macos' ? 'macOS 本机' : 'Windows 本机'}
                 </div>
-                <div className="mt-1 font-mono text-[11px] text-slate-500 dark:text-slate-400 tabular-nums">
-                  {settings.tunEnabled ? `TUN · ${settings.tunStack}` : 'Mixed'} · :{settings.mixedPort}
+                <div className="mt-1 font-mono text-[11px] text-slate-500 dark:text-slate-400 tabular-nums truncate">
+                  {settings.tunEnabled
+                    ? `TUN 网卡 (${settings.tunStack})`
+                    : `127.0.0.1:${settings.mixedPort}`}
                 </div>
                 <div className="mt-3 pt-2.5 border-t border-slate-100 dark:border-white/[0.06] flex items-center gap-1.5 text-xs">
                   {connected ? (
@@ -201,7 +207,7 @@ export function TopologyView({
                       />
                     </svg>
                     <span className="font-mono text-[10px] tabular-nums text-slate-500 dark:text-slate-400 whitespace-nowrap -mt-0.5">
-                      {connected ? formatLatency(v.nodeLatency) : '—'}
+                      {!connected ? '—' : v.isUnprobed ? '待实测' : formatLatency(v.nodeLatency)}
                     </span>
                   </div>
 
@@ -270,6 +276,10 @@ export function TopologyView({
                             <AlertTriangle className="w-3.5 h-3.5 text-amber-500 shrink-0" />
                             <span className="text-amber-600 dark:text-amber-400 truncate">高抖动</span>
                           </>
+                        ) : v.isUnprobed ? (
+                          <span className="text-slate-500 dark:text-slate-400 truncate">
+                            已保存·待测
+                          </span>
                         ) : (
                           <>
                             <CheckCircle2 className="w-3.5 h-3.5 text-emerald-500 shrink-0" />

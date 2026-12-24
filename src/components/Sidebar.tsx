@@ -1,5 +1,6 @@
 import {
   Activity,
+  BookOpen,
   FileCode2,
   GitBranch,
   Moon,
@@ -27,10 +28,11 @@ const NAV_ITEMS: Array<{
   label: string;
   icon: typeof Activity;
 }> = [
-  { id: 'overview', label: '概览与拓扑', icon: Activity },
-  { id: 'chains', label: '链式路由', icon: GitBranch },
+  { id: 'overview', label: '首页', icon: Activity },
   { id: 'nodes', label: '节点与订阅', icon: Server },
+  { id: 'chains', label: '链式路由', icon: GitBranch },
   { id: 'config', label: '内核与打包', icon: FileCode2 },
+  { id: 'guide', label: '使用说明', icon: BookOpen },
   { id: 'settings', label: '日志与设置', icon: SlidersHorizontal },
 ];
 

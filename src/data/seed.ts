@@ -8,7 +8,7 @@ import {
   TrafficSample,
 } from '../types/proxy';
 
-export const SEED_SUBSCRIPTIONS: SubscriptionSource[] = [
+export const SEED_SUBSCRIPTIONS: SubscriptionSource[] = ([
   {
     id: 'sub-ap',
     name: '亚太骨干专线',
@@ -33,9 +33,9 @@ export const SEED_SUBSCRIPTIONS: SubscriptionSource[] = [
     totalGb: 300,
     expiresAt: '2027-04-15',
   },
-];
+] as SubscriptionSource[]).map((s) => ({ ...s, isDemo: true }));
 
-export const SEED_NODES: ProxyNode[] = [
+export const SEED_NODES: ProxyNode[] = ([
   {
     id: 'node-sz-entry',
     tag: 'entry-sz-bgp',
@@ -272,9 +272,9 @@ export const SEED_NODES: ProxyNode[] = [
     keepAliveMs: 3300,
     consecutiveFailures: 0,
   },
-];
+] as ProxyNode[]).map((n) => ({ ...n, isDemo: true }));
 
-export const SEED_CHAINS: ProxyChain[] = [
+export const SEED_CHAINS: ProxyChain[] = ([
   {
     id: 'chain-ap-office',
     name: '亚太低延迟办公链',
@@ -407,7 +407,7 @@ export const SEED_CHAINS: ProxyChain[] = [
     },
     updatedAt: '2026-12-22 18:05',
   },
-];
+] as ProxyChain[]).map((c) => ({ ...c, isDemo: true }));
 
 export const SEED_RULES: RouteRule[] = [
   {
@@ -432,16 +432,6 @@ export const SEED_RULES: RouteRule[] = [
     matchType: 'domain_suffix',
     pattern: 'github.com, crates.io, rust-lang.org, npmjs.org',
     action: 'chain',
-    targetChainId: 'chain-ap-office',
-    enabled: true,
-  },
-  {
-    id: 'rule-privacy',
-    name: '隐私研究流量',
-    matchType: 'domain_suffix',
-    pattern: 'signal.org, proton.me',
-    action: 'chain',
-    targetChainId: 'chain-eu-privacy',
     enabled: true,
   },
   {
@@ -470,6 +460,7 @@ export const SEED_SETTINGS: ClientSettings = {
   probeConcurrency: 6,
   autoStart: true,
   systemProxy: false,
+  githubRepo: '',
 };
 
 export const SEED_LOGS: LogEntry[] = [

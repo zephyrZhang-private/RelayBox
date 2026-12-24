@@ -4,7 +4,7 @@ import { ClientSettings, ProxyChain, ProxyNode, RouteRule } from '../types/proxy
 import { generateRustTemplates, generateSingboxConfig } from '../utils/singboxGenerator';
 
 interface ConfigExportPageProps {
-  activeChain: ProxyChain;
+  activeChain: ProxyChain | null;
   chains: ProxyChain[];
   nodes: ProxyNode[];
   rules: RouteRule[];
@@ -75,14 +75,35 @@ export function ConfigExportPage({
   const [tab, setTab] = useState<ExportTab>('singbox');
   const [copied, setCopied] = useState(false);
 
+  const effectiveChain: ProxyChain = useMemo(
+    () =>
+      activeChain || {
+        id: 'empty-chain',
+        name: '未配置链路',
+        description: '',
+        hops: [],
+        failover: {
+          enabled: false,
+          probeIntervalSec: 6,
+          timeoutMs: 1000,
+          failureThreshold: 2,
+          recoveryThreshold: 3,
+          cooldownSec: 15,
+          preferLowJitter: true,
+        },
+        updatedAt: '',
+      },
+    [activeChain],
+  );
+
   const singboxJson = useMemo(
-    () => generateSingboxConfig(activeChain, chains, nodes, rules, settings),
-    [activeChain, chains, nodes, rules, settings],
+    () => generateSingboxConfig(effectiveChain, chains, nodes, rules, settings),
+    [effectiveChain, chains, nodes, rules, settings],
   );
 
   const rustFiles = useMemo(
-    () => generateRustTemplates(activeChain, settings),
-    [activeChain, settings],
+    () => generateRustTemplates(effectiveChain, settings),
+    [effectiveChain, settings],
   );
 
   const currentFile =

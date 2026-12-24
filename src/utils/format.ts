@@ -8,6 +8,8 @@ export const PROTOCOL_LABELS: Record<ProtocolType, string> = {
   tuic: 'TUIC v5',
   wireguard: 'WireGuard',
   vmess: 'VMess',
+  socks: 'SOCKS5',
+  http: 'HTTP 代理',
 };
 
 export const ENCRYPTION_LABELS: Record<EncryptionLayer, string> = {
@@ -17,6 +19,7 @@ export const ENCRYPTION_LABELS: Record<EncryptionLayer, string> = {
   ss2022_aes_256: 'AES-256-GCM (2022)',
   chacha20_poly1305: 'ChaCha20-Poly1305',
   wireguard_noise: 'Noise IKpsk2',
+  none: '无额外加密 (本地/明文)',
 };
 
 export const ROLE_LABELS: Record<HopRole, string> = {
