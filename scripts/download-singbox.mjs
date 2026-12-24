@@ -2,6 +2,7 @@ import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import zlib from 'node:zlib';
 
 const version = (process.env.SING_BOX_VERSION || '1.11.15').trim();
 const arch = (process.env.SING_BOX_ARCH || '').trim();
@@ -18,6 +19,80 @@ const destDir = path.resolve(process.cwd(), 'src-tauri', 'resources');
 const destBin = path.join(destDir, binName);
 const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'relaybox-singbox-'));
 const archivePath = path.join(tmpDir, `singbox.${ext}`);
+
+/**
+ * Pure Node.js ZIP single-file extractor (uses Central Directory + node:zlib).
+ * Zero dependency on unzip, PowerShell, or PSModulePath.
+ */
+function extractFileFromZip(zipBuf, targetFileName) {
+  // Locate End of Central Directory (EOCD) signature: 0x06054b50
+  let eocdOffset = -1;
+  const minOffset = Math.max(0, zipBuf.length - 65557);
+  for (let i = zipBuf.length - 22; i >= minOffset; i--) {
+    if (zipBuf.readUInt32LE(i) === 0x06054b50) {
+      eocdOffset = i;
+      break;
+    }
+  }
+  if (eocdOffset === -1) {
+    throw new Error('Invalid ZIP archive: End of Central Directory not found');
+  }
+
+  const totalEntries = zipBuf.readUInt16LE(eocdOffset + 10);
+  const cdOffset = zipBuf.readUInt32LE(eocdOffset + 16);
+  const normalizedTarget = targetFileName.replace(/\\/g, '/').toLowerCase();
+
+  let pos = cdOffset;
+  const foundNames = [];
+  for (let i = 0; i < totalEntries; i++) {
+    if (zipBuf.readUInt32LE(pos) !== 0x02014b50) {
+      throw new Error(`Invalid ZIP central directory entry at offset ${pos}`);
+    }
+    const method = zipBuf.readUInt16LE(pos + 10);
+    const compressedSize = zipBuf.readUInt32LE(pos + 20);
+    const uncompressedSize = zipBuf.readUInt32LE(pos + 24);
+    const nameLen = zipBuf.readUInt16LE(pos + 28);
+    const extraLen = zipBuf.readUInt16LE(pos + 30);
+    const commentLen = zipBuf.readUInt16LE(pos + 32);
+    const localHeaderOffset = zipBuf.readUInt32LE(pos + 42);
+    const entryName = zipBuf
+      .subarray(pos + 46, pos + 46 + nameLen)
+      .toString('utf8')
+      .replace(/\\/g, '/');
+    foundNames.push(entryName);
+
+    const lower = entryName.toLowerCase();
+    if (lower === normalizedTarget || lower.endsWith(`/${normalizedTarget}`)) {
+      if (zipBuf.readUInt32LE(localHeaderOffset) !== 0x04034b50) {
+        throw new Error(`Invalid ZIP local file header at offset ${localHeaderOffset}`);
+      }
+      const lhNameLen = zipBuf.readUInt16LE(localHeaderOffset + 26);
+      const lhExtraLen = zipBuf.readUInt16LE(localHeaderOffset + 28);
+      const dataStart = localHeaderOffset + 30 + lhNameLen + lhExtraLen;
+      const compressedData = zipBuf.subarray(dataStart, dataStart + compressedSize);
+
+      let outBuf;
+      if (method === 0) {
+        outBuf = Buffer.from(compressedData);
+      } else if (method === 8) {
+        outBuf = zlib.inflateRawSync(compressedData);
+      } else {
+        throw new Error(`Unsupported ZIP compression method ${method} for ${entryName}`);
+      }
+
+      if (outBuf.length !== uncompressedSize) {
+        throw new Error(
+          `ZIP size mismatch for ${entryName}: expected ${uncompressedSize}, got ${outBuf.length}`,
+        );
+      }
+      return { entryName, buffer: outBuf };
+    }
+
+    pos += 46 + nameLen + extraLen + commentLen;
+  }
+
+  throw new Error(`"${targetFileName}" not found in ZIP. Entries: ${foundNames.join(', ')}`);
+}
 
 async function downloadWithRetry(targetUrl, outPath, attempts = 5) {
   let lastError;
@@ -40,7 +115,7 @@ async function downloadWithRetry(targetUrl, outPath, attempts = 5) {
       }
       fs.writeFileSync(outPath, buf);
       console.log(`Downloaded ${(buf.length / 1024 / 1024).toFixed(2)} MB`);
-      return;
+      return buf;
     } catch (err) {
       lastError = err;
       console.warn(`Download attempt ${i} failed: ${err instanceof Error ? err.message : err}`);
@@ -54,47 +129,28 @@ async function downloadWithRetry(targetUrl, outPath, attempts = 5) {
   throw lastError;
 }
 
-function extractArchive(file, outDir, archiveExt) {
-  if (archiveExt === 'zip') {
-    if (process.platform === 'win32') {
-      const safeFile = file.replace(/'/g, "''");
-      const safeOut = outDir.replace(/'/g, "''");
-      execFileSync(
-        'powershell.exe',
-        [
-          '-NoProfile',
-          '-NonInteractive',
-          '-Command',
-          `Expand-Archive -LiteralPath '${safeFile}' -DestinationPath '${safeOut}' -Force`,
-        ],
-        { stdio: 'inherit' },
-      );
-      return;
-    }
-    execFileSync('unzip', ['-q', file, '-d', outDir], { stdio: 'inherit' });
-    return;
-  }
-
-  execFileSync('tar', ['-xzf', file, '-C', outDir], { stdio: 'inherit' });
-}
-
 try {
-  await downloadWithRetry(url, archivePath);
-  extractArchive(archivePath, tmpDir, ext);
-
-  const sourceBin = path.join(tmpDir, pkgName, binName);
-  if (!fs.existsSync(sourceBin)) {
-    throw new Error(`Extracted binary not found at ${sourceBin}`);
-  }
-
+  const archiveBuf = await downloadWithRetry(url, archivePath);
   fs.mkdirSync(destDir, { recursive: true });
-  fs.copyFileSync(sourceBin, destBin);
-  if (process.platform !== 'win32') {
-    fs.chmodSync(destBin, 0o755);
-  }
 
-  const stat = fs.statSync(destBin);
-  console.log(`Bundled ${destBin} (${(stat.size / 1024 / 1024).toFixed(2)} MB)`);
+  if (ext === 'zip') {
+    const { entryName, buffer } = extractFileFromZip(archiveBuf, binName);
+    if (buffer.length < 2 || buffer[0] !== 0x4d || buffer[1] !== 0x5a) {
+      throw new Error(`Extracted ${entryName} is not a valid Windows PE executable`);
+    }
+    fs.writeFileSync(destBin, buffer);
+    console.log(`Extracted ${entryName} -> ${destBin} (${(buffer.length / 1024 / 1024).toFixed(2)} MB)`);
+  } else {
+    execFileSync('tar', ['-xzf', archivePath, '-C', tmpDir], { stdio: 'inherit' });
+    const sourceBin = path.join(tmpDir, pkgName, binName);
+    if (!fs.existsSync(sourceBin)) {
+      throw new Error(`Extracted binary not found at ${sourceBin}`);
+    }
+    fs.copyFileSync(sourceBin, destBin);
+    fs.chmodSync(destBin, 0o755);
+    const stat = fs.statSync(destBin);
+    console.log(`Bundled ${destBin} (${(stat.size / 1024 / 1024).toFixed(2)} MB)`);
+  }
 } finally {
   fs.rmSync(tmpDir, { recursive: true, force: true });
 }
