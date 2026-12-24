@@ -20,7 +20,7 @@
     font-family: var(--font-sans);
     -webkit-font-smoothing: antialiased;
     -moz-osx-font-smoothing: grayscale;
-    @apply bg-[#F4F6F9] text-slate-900 dark:bg-[#0B0F17] dark:text-slate-100;
+    @apply bg-[#F2F4F8] text-slate-900 dark:bg-[#090C12] dark:text-slate-100;
   }
 
   button,
@@ -34,6 +34,15 @@
 
 .tabular-nums {
   font-variant-numeric: tabular-nums;
+}
+
+/* Tactile desktop-grade panel surface with subtle inner top edge highlight */
+.surface-panel {
+  @apply rounded-xl bg-white border border-slate-200/90 dark:bg-[#10151F] dark:border-white/[0.075] dark:shadow-[inset_0_1px_0_rgba(255,255,255,0.035)];
+}
+
+.surface-subpanel {
+  @apply rounded-lg bg-slate-50/90 border border-slate-200/80 dark:bg-[#0B0F17] dark:border-white/[0.06];
 }
 
 /* Subtle flow animation along active topology links */
@@ -67,7 +76,7 @@
 }
 
 ::-webkit-scrollbar-thumb {
-  @apply bg-slate-300 dark:bg-slate-700/80 rounded-full;
+  @apply bg-slate-300 dark:bg-slate-700/70 rounded-full;
 }
 
 ::-webkit-scrollbar-thumb:hover {

@@ -457,6 +457,7 @@ export const SEED_RULES: RouteRule[] = [
 export const SEED_SETTINGS: ClientSettings = {
   theme: 'dark',
   platform: 'macos',
+  routingMode: 'selected',
   tunEnabled: true,
   tunStack: 'mixed',
   tunMtu: 9000,

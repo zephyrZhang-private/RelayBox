@@ -9,7 +9,7 @@ import {
   Trash2,
   Zap,
 } from 'lucide-react';
-import { ChainHop, HopRole, ProxyChain, ProxyNode, RouteRule } from '../types/proxy';
+import { ChainHop, HopRole, ProxyChain, ProxyNode, RouteRule, RoutingMode } from '../types/proxy';
 import { ENCRYPTION_LABELS, PROTOCOL_LABELS, ROLE_LABELS, formatLatency } from '../utils/format';
 
 interface ChainBuilderPageProps {
@@ -18,6 +18,8 @@ interface ChainBuilderPageProps {
   onSelectChain: (id: string) => void;
   nodes: ProxyNode[];
   rules: RouteRule[];
+  routingMode: RoutingMode;
+  onChangeRoutingMode: (mode: RoutingMode) => void;
   onUpdateChain: (updated: ProxyChain) => void;
   onCreateChain: () => void;
   onDuplicateChain: (id: string) => void;
@@ -34,6 +36,8 @@ export function ChainBuilderPage({
   onSelectChain,
   nodes,
   rules,
+  routingMode,
+  onChangeRoutingMode,
   onUpdateChain,
   onCreateChain,
   onDuplicateChain,
@@ -615,14 +619,43 @@ export function ChainBuilderPage({
       </div>
 
       {/* Split Routing Rules */}
-      <section className="rounded-xl bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 p-5 space-y-4">
-        <div>
-          <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
-            分流路由规则
-          </h3>
-          <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
-            按域名、GeoSite、GeoIP 或进程将流量引导至指定代理链、直连或拦截。
-          </p>
+      <section className="surface-panel p-5 space-y-4">
+        <div className="flex flex-wrap items-start justify-between gap-4">
+          <div>
+            <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+              分流路由规则
+            </h3>
+            <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
+              {routingMode === 'selected'
+                ? '当前为「仅指定站点走代理」：只有下方命中代理链的域名/进程会走代理，其余流量与 DNS 全部走系统默认直连（route.final = direct）。'
+                : routingMode === 'bypass-cn'
+                  ? '当前为「绕过国内」：国内站点与 IP 直连，其余境外流量默认走当前主代理链。'
+                  : '当前为「全局代理」：除拦截规则外，所有流量均强制经由当前主代理链转发。'}
+            </p>
+          </div>
+
+          <div className="flex items-center gap-1 p-1 rounded-lg bg-slate-100 dark:bg-white/[0.05] shrink-0">
+            {(
+              [
+                { id: 'selected', label: '仅指定站点代理' },
+                { id: 'bypass-cn', label: '绕过国内' },
+                { id: 'global', label: '全局代理' },
+              ] as Array<{ id: RoutingMode; label: string }>
+            ).map((m) => (
+              <button
+                key={m.id}
+                type="button"
+                onClick={() => onChangeRoutingMode(m.id)}
+                className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
+                  routingMode === m.id
+                    ? 'bg-white text-slate-900 shadow-xs dark:bg-[#171E2C] dark:text-slate-100'
+                    : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
+                }`}
+              >
+                {m.label}
+              </button>
+            ))}
+          </div>
         </div>
 
         <form onSubmit={handleSubmitRule} className="grid grid-cols-1 md:grid-cols-12 gap-2.5">

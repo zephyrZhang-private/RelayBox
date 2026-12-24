@@ -126,9 +126,12 @@ export interface TrafficSample {
   e2eLatencyMs: number;
 }
 
+export type RoutingMode = 'selected' | 'bypass-cn' | 'global';
+
 export interface ClientSettings {
   theme: 'dark' | 'light';
   platform: 'macos' | 'windows';
+  routingMode: RoutingMode;
   tunEnabled: boolean;
   tunStack: 'system' | 'gvisor' | 'mixed';
   tunMtu: number;

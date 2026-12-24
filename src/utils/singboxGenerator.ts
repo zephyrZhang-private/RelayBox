@@ -213,14 +213,28 @@ export function generateSingboxConfig(
     });
   }
 
+  const routingMode = settings.routingMode || 'selected';
   const singboxRules: Array<Record<string, unknown>> = [];
+  const remoteDnsRules: Array<Record<string, unknown>> = [];
+
   rules
     .filter((r) => r.enabled)
     .forEach((r) => {
+      if (routingMode === 'selected' && r.action === 'direct') {
+        // In whitelist mode, unmatched traffic already defaults to direct.
+        return;
+      }
+      if (routingMode === 'global' && r.action === 'direct') {
+        // Global mode sends all non-blocked traffic through the proxy chain.
+        return;
+      }
+
       const values = r.pattern
         .split(',')
         .map((s) => s.trim())
         .filter(Boolean);
+      if (values.length === 0) return;
+
       const outbound =
         r.action === 'direct'
           ? 'direct'
@@ -234,7 +248,27 @@ export function generateSingboxConfig(
         [r.matchType]: values.length === 1 ? values[0] : values,
         outbound,
       });
+
+      if (
+        routingMode === 'selected' &&
+        r.action === 'chain' &&
+        (r.matchType === 'domain_suffix' || r.matchType === 'geosite')
+      ) {
+        remoteDnsRules.push({
+          [r.matchType]: values.length === 1 ? values[0] : values,
+          server: 'dns-remote',
+        });
+      }
     });
+
+  const routeFinal = routingMode === 'selected' ? 'direct' : activeChain.id;
+  const dnsFinal = routingMode === 'selected' ? 'dns-direct' : 'dns-remote';
+  const dnsRules =
+    routingMode === 'selected'
+      ? remoteDnsRules
+      : routingMode === 'bypass-cn'
+        ? [{ geosite: 'cn', server: 'dns-direct' }]
+        : [];
 
   const config = {
     log: {
@@ -254,19 +288,15 @@ export function generateSingboxConfig(
           detour: 'direct',
         },
       ],
-      rules: [
-        {
-          geosite: 'cn',
-          server: 'dns-direct',
-        },
-      ],
+      rules: dnsRules,
+      final: dnsFinal,
       strategy: 'prefer_ipv4',
     },
     inbounds,
     outbounds,
     route: {
       rules: singboxRules,
-      final: activeChain.id,
+      final: routeFinal,
       auto_detect_interface: true,
     },
     experimental: {

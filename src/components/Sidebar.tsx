@@ -30,7 +30,7 @@ const NAV_ITEMS: Array<{
   { id: 'overview', label: '概览与拓扑', icon: Activity },
   { id: 'chains', label: '链式路由', icon: GitBranch },
   { id: 'nodes', label: '节点与订阅', icon: Server },
-  { id: 'config', label: '内核配置', icon: FileCode2 },
+  { id: 'config', label: '内核与打包', icon: FileCode2 },
   { id: 'settings', label: '日志与设置', icon: SlidersHorizontal },
 ];
 
@@ -46,18 +46,34 @@ export function Sidebar({
   chainCount,
 }: SidebarProps) {
   const content = (
-    <div className="flex h-full flex-col bg-white dark:bg-[#0E131E] border-r border-slate-200 dark:border-slate-800/90">
-      {/* Brand mark: clean single wordmark */}
-      <div className="flex h-16 items-center justify-between px-5 border-b border-slate-200 dark:border-slate-800/90 shrink-0">
+    <div className="flex h-full flex-col bg-white dark:bg-[#0C1018] border-r border-slate-200/90 dark:border-white/[0.065]">
+      {/* Brand mark */}
+      <div className="flex h-16 items-center justify-between px-5 border-b border-slate-200/80 dark:border-white/[0.06] shrink-0">
         <button
           type="button"
           onClick={() => {
             onSelectSection('overview');
             onCloseMobile();
           }}
-          className="text-left focus-visible:ring-2 focus-visible:ring-blue-500 rounded-md"
+          className="flex items-center gap-2.5 text-left rounded-md"
         >
-          <span className="text-[19px] font-bold tracking-tight text-slate-900 dark:text-slate-100 whitespace-nowrap">
+          <span className="flex h-7 w-7 items-center justify-center rounded-lg bg-blue-600/12 text-blue-600 dark:bg-blue-500/18 dark:text-blue-400 border border-blue-500/20">
+            <svg
+              viewBox="0 0 24 24"
+              className="h-4 w-4"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="2.1"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+              aria-hidden="true"
+            >
+              <path d="M9 17H7A5 5 0 0 1 7 7h2" />
+              <path d="M15 7h2a5 5 0 1 1 0 10h-2" />
+              <line x1="8" y1="12" x2="16" y2="12" />
+            </svg>
+          </span>
+          <span className="text-[17px] font-bold tracking-tight text-slate-900 dark:text-slate-100 whitespace-nowrap">
             RelayBox
           </span>
         </button>
@@ -72,7 +88,7 @@ export function Sidebar({
       </div>
 
       {/* Primary navigation */}
-      <nav className="flex-1 px-3 py-5 space-y-1 overflow-y-auto" aria-label="主导航">
+      <nav className="flex-1 px-3 py-4 space-y-0.5 overflow-y-auto" aria-label="主导航">
         {NAV_ITEMS.map((item) => {
           const Icon = item.icon;
           const active = activeSection === item.id;
@@ -91,18 +107,21 @@ export function Sidebar({
                 onSelectSection(item.id);
                 onCloseMobile();
               }}
-              className={`w-full flex items-center justify-between px-3 py-2.5 rounded-lg text-[14px] font-medium transition-colors duration-150 whitespace-nowrap shrink-0 ${
+              className={`w-full flex items-center justify-between px-3 py-2.5 rounded-lg text-[13.5px] font-medium transition-all duration-150 whitespace-nowrap shrink-0 ${
                 active
-                  ? 'bg-blue-600/10 text-blue-600 dark:bg-blue-500/15 dark:text-blue-400'
-                  : 'text-slate-600 hover:bg-slate-100 hover:text-slate-900 dark:text-slate-400 dark:hover:bg-slate-800/60 dark:hover:text-slate-100'
+                  ? 'bg-slate-900/[0.06] text-slate-900 dark:bg-white/[0.08] dark:text-white dark:shadow-[inset_0_1px_0_rgba(255,255,255,0.06)]'
+                  : 'text-slate-600 hover:bg-slate-100/80 hover:text-slate-900 dark:text-slate-400 dark:hover:bg-white/[0.04] dark:hover:text-slate-200'
               }`}
             >
               <span className="flex items-center gap-2.5 min-w-0">
-                <Icon className="w-4 h-4 shrink-0" strokeWidth={active ? 2.2 : 1.8} />
+                <Icon
+                  className={`w-4 h-4 shrink-0 ${active ? 'text-blue-600 dark:text-blue-400' : ''}`}
+                  strokeWidth={active ? 2.1 : 1.75}
+                />
                 <span className="truncate">{item.label}</span>
               </span>
               {countHint !== undefined && (
-                <span className="font-mono text-xs tabular-nums text-slate-400 dark:text-slate-500">
+                <span className="font-mono text-[11px] tabular-nums text-slate-400 dark:text-slate-500">
                   {countHint}
                 </span>
               )}
@@ -112,13 +131,13 @@ export function Sidebar({
       </nav>
 
       {/* Bottom client platform & theme controls */}
-      <div className="p-4 border-t border-slate-200 dark:border-slate-800/90 space-y-2.5 shrink-0">
-        <div className="flex items-center justify-between px-1 text-xs text-slate-500 dark:text-slate-400">
+      <div className="p-3.5 border-t border-slate-200/80 dark:border-white/[0.06] space-y-2 shrink-0">
+        <div className="flex items-center justify-between px-2 py-1 text-xs text-slate-500 dark:text-slate-400">
           <span>目标平台</span>
           <button
             type="button"
             onClick={onTogglePlatform}
-            className="font-mono text-xs text-slate-700 dark:text-slate-200 hover:text-blue-600 dark:hover:text-blue-400 transition-colors whitespace-nowrap"
+            className="font-mono text-[11px] text-slate-700 dark:text-slate-200 hover:text-blue-600 dark:hover:text-blue-400 transition-colors whitespace-nowrap"
           >
             {settings.platform === 'macos' ? 'macOS · utun' : 'Windows · WinTUN'}
           </button>
@@ -127,17 +146,17 @@ export function Sidebar({
         <button
           type="button"
           onClick={onToggleTheme}
-          className="w-full flex items-center justify-between px-3 py-2 rounded-lg text-xs font-medium text-slate-700 dark:text-slate-300 bg-slate-100 hover:bg-slate-200/80 dark:bg-slate-800/70 dark:hover:bg-slate-800 transition-colors whitespace-nowrap"
+          className="w-full flex items-center justify-between px-3 py-2 rounded-lg text-xs font-medium text-slate-700 dark:text-slate-300 bg-slate-100/90 hover:bg-slate-200/80 dark:bg-white/[0.04] dark:hover:bg-white/[0.08] border border-transparent dark:border-white/[0.05] transition-colors whitespace-nowrap"
         >
           <span className="flex items-center gap-2">
             {settings.theme === 'dark' ? (
-              <Moon className="w-3.5 h-3.5" />
+              <Moon className="w-3.5 h-3.5 text-blue-400" />
             ) : (
-              <Sun className="w-3.5 h-3.5" />
+              <Sun className="w-3.5 h-3.5 text-amber-500" />
             )}
             <span>{settings.theme === 'dark' ? '深色模式' : '浅色模式'}</span>
           </span>
-          <span className="text-slate-400 dark:text-slate-500">切换</span>
+          <span className="text-[11px] text-slate-400 dark:text-slate-500">切换</span>
         </button>
       </div>
     </div>
@@ -152,7 +171,7 @@ export function Sidebar({
       {mobileOpen && (
         <div className="fixed inset-0 z-50 lg:hidden flex">
           <div
-            className="fixed inset-0 bg-slate-950/60 backdrop-blur-[1px]"
+            className="fixed inset-0 bg-slate-950/70 backdrop-blur-[2px]"
             onClick={onCloseMobile}
             aria-hidden="true"
           />

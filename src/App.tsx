@@ -72,7 +72,7 @@ const SECTION_TITLES: Record<NavSection, string> = {
   overview: '概览与拓扑',
   chains: '链式路由',
   nodes: '节点与订阅',
-  config: '内核配置',
+  config: '内核与打包',
   settings: '日志与设置',
 };
 
@@ -581,7 +581,7 @@ export default function App() {
   };
 
   return (
-    <div className="min-h-screen flex bg-[#F4F6F9] text-slate-900 dark:bg-[#0B0F17] dark:text-slate-100">
+    <div className="min-h-screen flex bg-[#F2F4F8] text-slate-900 dark:bg-[#090C12] dark:text-slate-100">
       <Sidebar
         activeSection={section}
         onSelectSection={setSection}
@@ -606,17 +606,17 @@ export default function App() {
 
       <div className="flex-1 flex flex-col min-w-0">
         {/* Clean minimal top bar */}
-        <header className="sticky top-0 z-30 h-16 px-4 sm:px-6 lg:px-8 flex items-center justify-between gap-8 border-b border-slate-200 dark:border-slate-800/90 bg-white/90 dark:bg-[#0B0F17]/90 backdrop-blur-md">
+        <header className="sticky top-0 z-30 h-16 px-4 sm:px-6 lg:px-8 flex items-center justify-between gap-8 border-b border-slate-200/80 dark:border-white/[0.06] bg-white/85 dark:bg-[#090C12]/85 backdrop-blur-md">
           <div className="flex items-center gap-3 min-w-0">
             <button
               type="button"
               onClick={() => setMobileMenuOpen(true)}
               aria-label="打开导航菜单"
-              className="lg:hidden p-2 -ml-2 rounded-lg text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800"
+              className="lg:hidden p-2 -ml-2 rounded-lg text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-white/[0.06]"
             >
               <Menu className="w-5 h-5" />
             </button>
-            <h1 className="text-base sm:text-lg font-semibold tracking-tight text-slate-900 dark:text-slate-100 whitespace-nowrap truncate">
+            <h1 className="text-[15px] sm:text-[16px] font-semibold tracking-tight text-slate-900 dark:text-slate-100 whitespace-nowrap truncate">
               {SECTION_TITLES[section]}
             </h1>
           </div>
@@ -624,10 +624,10 @@ export default function App() {
           <button
             type="button"
             onClick={handleToggleConnection}
-            className={`inline-flex items-center gap-2 px-4 py-2 rounded-lg text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+            className={`inline-flex items-center gap-2 px-4 py-2 rounded-lg text-xs font-medium transition-all whitespace-nowrap shrink-0 ${
               connected
-                ? 'bg-emerald-600 hover:bg-emerald-700 text-white'
-                : 'bg-slate-900 hover:bg-slate-800 text-white dark:bg-blue-600 dark:hover:bg-blue-700'
+                ? 'bg-emerald-600 hover:bg-emerald-500 text-white shadow-[0_1px_2px_rgba(16,185,129,0.25)]'
+                : 'bg-slate-900 hover:bg-slate-800 text-white dark:bg-blue-600 dark:hover:bg-blue-500'
             }`}
           >
             <Power className="w-3.5 h-3.5" />
@@ -669,6 +669,24 @@ export default function App() {
               }}
               nodes={nodes}
               rules={rules}
+              routingMode={settings.routingMode || 'selected'}
+              onChangeRoutingMode={(mode) => {
+                setSettings((prev) => ({ ...prev, routingMode: mode }));
+                pushLog(
+                  'info',
+                  'route::mode',
+                  `已切换分流模式为「${
+                    mode === 'selected' ? '仅指定站点走代理' : mode === 'bypass-cn' ? '绕过国内' : '全局代理'
+                  }」`,
+                );
+                notify(
+                  mode === 'selected'
+                    ? '已设为仅指定站点走代理，其余默认直连'
+                    : mode === 'bypass-cn'
+                      ? '已切换为绕过国内模式'
+                      : '已切换为全局代理模式',
+                );
+              }}
               onUpdateChain={handleUpdateChain}
               onCreateChain={handleCreateChain}
               onDuplicateChain={handleDuplicateChain}
