@@ -79,6 +79,11 @@ export function SettingsLogsPage({
   const [checkingUpdate, setCheckingUpdate] = useState(false);
   const [updateStatus, setUpdateStatus] = useState<string | null>(null);
   const [releaseResult, setReleaseResult] = useState<ReleaseCheckResult | null>(null);
+  const [proxyTesting, setProxyTesting] = useState(false);
+  const [proxyTestMsg, setProxyTestMsg] = useState<string | null>(null);
+  const [proxyTestOk, setProxyTestOk] = useState<boolean | null>(null);
+  const [coreLogs, setCoreLogs] = useState<string[] | null>(null);
+  const [loadingCoreLogs, setLoadingCoreLogs] = useState(false);
 
   const getTauriInvoke = () =>
     (
@@ -419,6 +424,9 @@ export function SettingsLogsPage({
               className="accent-blue-600"
             />
             <span>启用 TUN 全局接管</span>
+            <span className="text-[11px] text-amber-600 dark:text-amber-400">
+              （需管理员权限，普通运行请关闭并改用系统代理）
+            </span>
           </label>
           <label className="inline-flex items-center gap-2 cursor-pointer">
             <input
@@ -550,7 +558,64 @@ export function SettingsLogsPage({
             </p>
           </div>
 
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
+            {isDesktopApp && (
+              <>
+                <button
+                  type="button"
+                  disabled={proxyTesting}
+                  onClick={async () => {
+                    const invoke = getTauriInvoke();
+                    if (!invoke) return;
+                    setProxyTesting(true);
+                    setProxyTestMsg(null);
+                    setProxyTestOk(null);
+                    try {
+                      const res = await invoke<{
+                        ok: boolean;
+                        status_code: number | null;
+                        latency_ms: number;
+                        target_url: string;
+                      }>('test_proxy_port', {
+                        port: settings.mixedPort,
+                        targetUrl: settings.probeUrl,
+                      });
+                      setProxyTestOk(res.ok);
+                      setProxyTestMsg(
+                        `代理连通成功：HTTP ${res.status_code ?? '-'} · ${res.latency_ms} ms`,
+                      );
+                    } catch (err) {
+                      setProxyTestOk(false);
+                      setProxyTestMsg(err instanceof Error ? err.message : String(err));
+                    } finally {
+                      setProxyTesting(false);
+                    }
+                  }}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg border border-blue-500/30 bg-blue-600/10 text-blue-600 dark:text-blue-400 hover:bg-blue-600/15 disabled:opacity-50"
+                >
+                  <RefreshCw className={`w-3.5 h-3.5 ${proxyTesting ? 'animate-spin' : ''}`} />
+                  <span>{proxyTesting ? '测试中...' : '测试本地代理'}</span>
+                </button>
+                <button
+                  type="button"
+                  disabled={loadingCoreLogs}
+                  onClick={async () => {
+                    const invoke = getTauriInvoke();
+                    if (!invoke) return;
+                    setLoadingCoreLogs(true);
+                    try {
+                      const lines = await invoke<string[]>('get_core_logs');
+                      setCoreLogs(lines);
+                    } finally {
+                      setLoadingCoreLogs(false);
+                    }
+                  }}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800"
+                >
+                  <span>{loadingCoreLogs ? '读取中...' : '内核实时日志'}</span>
+                </button>
+              </>
+            )}
             <button
               type="button"
               onClick={handleExportLogs}
@@ -569,6 +634,36 @@ export function SettingsLogsPage({
             </button>
           </div>
         </div>
+
+        {proxyTestMsg && (
+          <div
+            className={`px-3 py-2 rounded-lg text-xs border break-words ${
+              proxyTestOk
+                ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'
+                : 'border-red-500/30 bg-red-500/10 text-red-700 dark:text-red-300'
+            }`}
+          >
+            {proxyTestMsg}
+          </div>
+        )}
+
+        {coreLogs !== null && (
+          <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-950 text-slate-200 p-3 space-y-2">
+            <div className="flex items-center justify-between text-[11px] text-slate-400">
+              <span>sing-box 最近输出（{coreLogs.length} 行）</span>
+              <button
+                type="button"
+                onClick={() => setCoreLogs(null)}
+                className="hover:text-slate-200"
+              >
+                收起
+              </button>
+            </div>
+            <pre className="text-[11px] leading-relaxed font-mono whitespace-pre-wrap break-all max-h-56 overflow-y-auto">
+              {coreLogs.length > 0 ? coreLogs.join('\n') : '暂无内核输出（请先点击连接后再刷新）'}
+            </pre>
+          </div>
+        )}
 
         <div className="flex flex-wrap items-center gap-2.5">
           <div className="flex items-center gap-1 p-1 rounded-lg bg-slate-100 dark:bg-slate-800/70">

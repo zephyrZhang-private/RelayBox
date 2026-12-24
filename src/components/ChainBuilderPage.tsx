@@ -435,7 +435,10 @@ export function ChainBuilderPage({
                     </div>
 
                     <div className="md:col-span-3 flex items-end gap-4 pb-2 text-xs text-slate-600 dark:text-slate-300">
-                      <label className="inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap">
+                      <label
+                        title="仅当服务端开启了 sing-box h2mux 时勾选；绝大多数节点/机场请保持关闭，否则会握手断开"
+                        className="inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
+                      >
                         <input
                           type="checkbox"
                           checked={hop.multiplex}
@@ -479,8 +482,8 @@ export function ChainBuilderPage({
                     <div className="text-[11px] text-slate-500 dark:text-slate-400 mb-2">
                       故障转移备用节点（当前跳点超时后自动接管）
                     </div>
-                    <div className="flex flex-wrap gap-2">
-                      {backupCandidates.slice(0, 6).map((candidate) => {
+                    <div className="flex flex-wrap gap-2 max-h-36 overflow-y-auto pr-1">
+                      {backupCandidates.map((candidate) => {
                         const checked = hop.backupNodeIds.includes(candidate.id);
                         return (
                           <button
@@ -552,7 +555,7 @@ export function ChainBuilderPage({
               </div>
               <input
                 type="range"
-                min={2}
+                min={1}
                 max={30}
                 value={chain.failover.probeIntervalSec}
                 onChange={(e) =>

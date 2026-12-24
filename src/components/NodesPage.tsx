@@ -451,8 +451,7 @@ export function NodesPage({
           ? manualGrpcService.trim()
           : undefined,
       allowInsecure: usesTls && manualEncryption !== 'reality' ? manualAllowInsecure : false,
-      muxEnabled:
-        !isVision && !['hysteria2', 'tuic', 'wireguard', 'socks', 'http'].includes(manualProtocol),
+      muxEnabled: isVision ? false : existing ? existing.muxEnabled : false,
       udpSupported: manualProtocol !== 'http',
       latencyMs: existing ? existing.latencyMs : null,
       jitterMs: existing ? existing.jitterMs : 0,

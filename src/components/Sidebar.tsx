@@ -141,7 +141,13 @@ export function Sidebar({
             onClick={onTogglePlatform}
             className="font-mono text-[11px] text-slate-700 dark:text-slate-200 hover:text-blue-600 dark:hover:text-blue-400 transition-colors whitespace-nowrap"
           >
-            {settings.platform === 'macos' ? 'macOS · utun' : 'Windows · WinTUN'}
+            {settings.platform === 'macos'
+              ? settings.tunEnabled
+                ? 'macOS · utun'
+                : 'macOS · 系统代理'
+              : settings.tunEnabled
+                ? 'Windows · WinTUN'
+                : 'Windows · 系统代理'}
           </button>
         </div>
 

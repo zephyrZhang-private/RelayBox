@@ -131,11 +131,57 @@ function parsePersistedJson(raw: string): PersistedState | null {
   }
 }
 
+const TUN_OFF_MIGRATION_KEY = 'relaybox_tun_default_off_v1';
+const ROUTING_MODE_MIGRATION_KEY = 'relaybox_routing_bypass_cn_v1';
+const MUX_OFF_MIGRATION_KEY = 'relaybox_mux_default_off_v1';
+
 function loadState(): PersistedState {
   try {
     const raw = localStorage.getItem(STORAGE_KEY);
-    if (!raw) return emptyState();
-    return parsePersistedJson(raw) ?? emptyState();
+    if (!raw) {
+      localStorage.setItem(TUN_OFF_MIGRATION_KEY, '1');
+      localStorage.setItem(ROUTING_MODE_MIGRATION_KEY, '1');
+      localStorage.setItem(MUX_OFF_MIGRATION_KEY, '1');
+      return emptyState();
+    }
+    let state = parsePersistedJson(raw) ?? emptyState();
+    if (!localStorage.getItem(TUN_OFF_MIGRATION_KEY)) {
+      localStorage.setItem(TUN_OFF_MIGRATION_KEY, '1');
+      if (state.settings.tunEnabled || state.settings.strictRoute) {
+        state = {
+          ...state,
+          settings: {
+            ...state.settings,
+            tunEnabled: false,
+            strictRoute: false,
+          },
+        };
+      }
+    }
+    if (!localStorage.getItem(ROUTING_MODE_MIGRATION_KEY)) {
+      localStorage.setItem(ROUTING_MODE_MIGRATION_KEY, '1');
+      if (state.settings.routingMode === 'selected') {
+        state = {
+          ...state,
+          settings: {
+            ...state.settings,
+            routingMode: 'bypass-cn',
+          },
+        };
+      }
+    }
+    if (!localStorage.getItem(MUX_OFF_MIGRATION_KEY)) {
+      localStorage.setItem(MUX_OFF_MIGRATION_KEY, '1');
+      state = {
+        ...state,
+        nodes: state.nodes.map((n) => (n.muxEnabled ? { ...n, muxEnabled: false } : n)),
+        chains: state.chains.map((c) => ({
+          ...c,
+          hops: c.hops.map((h) => (h.multiplex ? { ...h, multiplex: false } : h)),
+        })),
+      };
+    }
+    return state;
   } catch {
     return emptyState();
   }
@@ -318,6 +364,11 @@ export default function App() {
               );
 
             if (healthyCandidates.length === 0) return hop;
+            healthyCandidates.sort((a, b) => {
+              const la = a.latencyMs && a.latencyMs > 0 ? a.latencyMs : Number.POSITIVE_INFINITY;
+              const lb = b.latencyMs && b.latencyMs > 0 ? b.latencyMs : Number.POSITIVE_INFINITY;
+              return la - lb;
+            });
             const target = healthyCandidates[0];
             changed = true;
             pushLog(
@@ -452,10 +503,18 @@ export default function App() {
       );
       notify(`已连接：${targetChain.name}（${proxyHint}）`);
     } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
+      const rawMsg = err instanceof Error ? err.message : String(err);
+      const isTunAccessDenied = /configure tun interface|access is denied/i.test(rawMsg);
+      const tunHint =
+        'TUN 模式需要管理员权限：请在「日志与设置」取消勾选「启用 TUN 全局接管」，保留「同步设置系统 HTTP 代理」即可直接连接（或右键以管理员身份运行软件）。';
+      const logDetail = isTunAccessDenied ? `${rawMsg}\n提示：${tunHint}` : rawMsg;
       setConnected(false);
-      pushLog('error', 'core::singbox', `连接「${targetChain.name}」失败`, msg);
-      notify(`连接失败：${msg.length > 90 ? `${msg.slice(0, 90)}…` : msg}`);
+      pushLog('error', 'core::singbox', `连接「${targetChain.name}」失败`, logDetail);
+      notify(
+        isTunAccessDenied
+          ? `连接失败：${tunHint}`
+          : `连接失败：${rawMsg.length > 90 ? `${rawMsg.slice(0, 90)}…` : rawMsg}`,
+      );
     } finally {
       setConnecting(false);
     }

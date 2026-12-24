@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Manager, RunEvent, State};
-use tokio::io::AsyncReadExt;
+use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::net::TcpStream;
 use tokio::process::{Child, Command};
 use tokio::sync::RwLock;
@@ -112,6 +112,37 @@ fn read_singbox_version(path: &Path) -> Option<String> {
 }
 
 #[cfg(target_os = "windows")]
+#[link(name = "wininet")]
+extern "system" {
+    fn InternetSetOptionW(
+        h_internet: *mut std::ffi::c_void,
+        dw_option: u32,
+        lp_buffer: *mut std::ffi::c_void,
+        dw_buffer_length: u32,
+    ) -> i32;
+}
+
+#[cfg(target_os = "windows")]
+fn notify_windows_proxy_changed() {
+    const INTERNET_OPTION_REFRESH: u32 = 37;
+    const INTERNET_OPTION_SETTINGS_CHANGED: u32 = 39;
+    unsafe {
+        let _ = InternetSetOptionW(
+            std::ptr::null_mut(),
+            INTERNET_OPTION_SETTINGS_CHANGED,
+            std::ptr::null_mut(),
+            0,
+        );
+        let _ = InternetSetOptionW(
+            std::ptr::null_mut(),
+            INTERNET_OPTION_REFRESH,
+            std::ptr::null_mut(),
+            0,
+        );
+    }
+}
+
+#[cfg(target_os = "windows")]
 fn set_os_system_proxy(port: u16) -> Result<(), String> {
     use std::os::windows::process::CommandExt;
     let reg_key = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings";
@@ -132,6 +163,7 @@ fn set_os_system_proxy(port: u16) -> Result<(), String> {
             return Err("写入 Windows 系统代理注册表失败".into());
         }
     }
+    notify_windows_proxy_changed();
     Ok(())
 }
 
@@ -143,6 +175,7 @@ fn clear_os_system_proxy() {
         .args(["add", reg_key, "/v", "ProxyEnable", "/t", "REG_DWORD", "/d", "0", "/f"])
         .creation_flags(CREATE_NO_WINDOW)
         .status();
+    notify_windows_proxy_changed();
 }
 
 #[cfg(target_os = "macos")]
@@ -230,6 +263,7 @@ struct SingBoxRuntime {
     child: Option<Child>,
     system_proxy_enabled: bool,
     mixed_port: Option<u16>,
+    recent_logs: Arc<RwLock<Vec<String>>>,
 }
 
 impl SingBoxRuntime {
@@ -238,6 +272,7 @@ impl SingBoxRuntime {
             child: None,
             system_proxy_enabled: false,
             mixed_port: None,
+            recent_logs: Arc::new(RwLock::new(Vec::new())),
         }
     }
 
@@ -297,14 +332,43 @@ impl SingBoxRuntime {
             .spawn()
             .map_err(|e| format!("无法启动 {}：{e}", binary.display()))?;
 
+        // Reset and stream stdout/stderr into the rolling runtime log buffer
+        {
+            let mut guard = self.recent_logs.write().await;
+            guard.clear();
+        }
+        let log_buf_out = self.recent_logs.clone();
+        if let Some(stdout) = child.stdout.take() {
+            tokio::spawn(async move {
+                let mut reader = BufReader::new(stdout).lines();
+                while let Ok(Some(line)) = reader.next_line().await {
+                    let mut guard = log_buf_out.write().await;
+                    if guard.len() >= 120 {
+                        guard.remove(0);
+                    }
+                    guard.push(line);
+                }
+            });
+        }
+        let log_buf_err = self.recent_logs.clone();
+        if let Some(stderr) = child.stderr.take() {
+            tokio::spawn(async move {
+                let mut reader = BufReader::new(stderr).lines();
+                while let Ok(Some(line)) = reader.next_line().await {
+                    let mut guard = log_buf_err.write().await;
+                    if guard.len() >= 120 {
+                        guard.remove(0);
+                    }
+                    guard.push(line);
+                }
+            });
+        }
+
         // Wait briefly to catch immediate config / bind errors from sing-box
-        tokio::time::sleep(Duration::from_millis(450)).await;
+        tokio::time::sleep(Duration::from_millis(600)).await;
         if let Ok(Some(status)) = child.try_wait() {
-            let mut err_buf = String::new();
-            if let Some(mut stderr) = child.stderr.take() {
-                let _ = stderr.read_to_string(&mut err_buf).await;
-            }
-            let detail = err_buf.trim();
+            tokio::time::sleep(Duration::from_millis(60)).await;
+            let detail = self.recent_logs.read().await.join("\n").trim().to_string();
             if detail.is_empty() {
                 return Err(format!("sing-box 启动后立即退出（状态码 {}）", status));
             }
@@ -651,6 +715,58 @@ fn open_external_url(url: String) -> Result<(), String> {
     Ok(())
 }
 
+#[derive(Serialize)]
+struct ProxyTestResult {
+    ok: bool,
+    status_code: Option<u16>,
+    latency_ms: u64,
+    target_url: String,
+}
+
+#[tauri::command]
+async fn get_core_logs(state: State<'_, AppState>) -> Result<Vec<String>, String> {
+    let buf = {
+        let rt = state.runtime.read().await;
+        rt.recent_logs.clone()
+    };
+    let lines = buf.read().await.clone();
+    Ok(lines)
+}
+
+#[tauri::command]
+async fn test_proxy_port(port: u16, target_url: Option<String>) -> Result<ProxyTestResult, String> {
+    let url = target_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| s.starts_with("https://") || s.starts_with("http://"))
+        .unwrap_or("https://www.gstatic.com/generate_204")
+        .to_string();
+    let proxy_url = format!("http://127.0.0.1:{port}");
+    let proxy = reqwest::Proxy::all(&proxy_url)
+        .map_err(|e| format!("构造本地代理地址失败：{e}"))?;
+    let client = reqwest::Client::builder()
+        .proxy(proxy)
+        .timeout(Duration::from_secs(8))
+        .user_agent("RelayBox-SelfCheck/0.1")
+        .build()
+        .map_err(|e| format!("创建测试客户端失败：{e}"))?;
+
+    let started = Instant::now();
+    let resp = client
+        .get(&url)
+        .send()
+        .await
+        .map_err(|e| format!("通过 {proxy_url} 访问 {url} 失败：{e}"))?;
+    let latency_ms = started.elapsed().as_millis() as u64;
+    let status = resp.status().as_u16();
+    Ok(ProxyTestResult {
+        ok: resp.status().is_success(),
+        status_code: Some(status),
+        latency_ms,
+        target_url: url,
+    })
+}
+
 fn main() {
     let runtime = Arc::new(RwLock::new(SingBoxRuntime::new()));
 
@@ -658,6 +774,8 @@ fn main() {
         .manage(AppState { runtime })
         .invoke_handler(tauri::generate_handler![
             get_core_status,
+            get_core_logs,
+            test_proxy_port,
             apply_chain_config,
             disconnect_core,
             probe_node_tcp,

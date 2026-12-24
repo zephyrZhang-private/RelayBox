@@ -6,6 +6,7 @@ function buildNodeOutbound(
   multiplex: boolean,
   padding: boolean,
   tagOverride?: string,
+  connectTimeoutMs?: number,
 ): Record<string, unknown> {
   const base: Record<string, unknown> = {
     type: node.protocol,
@@ -16,6 +17,11 @@ function buildNodeOutbound(
 
   if (detourTag) {
     base.detour = detourTag;
+  }
+
+  if (connectTimeoutMs && connectTimeoutMs > 0) {
+    const clampedMs = Math.max(1000, Math.min(5000, Math.round(connectTimeoutMs)));
+    base.connect_timeout = `${clampedMs}ms`;
   }
 
   switch (node.protocol) {
@@ -186,47 +192,75 @@ export function generateSingboxConfig(
 
   const pushChainOutbounds = (chain: ProxyChain) => {
     let previousTag: string | undefined;
+    const allocUniqueTag = (rawTag: string, nodeId: string): string => {
+      if (!addedTags.has(rawTag)) return rawTag;
+      let candidate = `${rawTag}-${nodeId.slice(-4)}`;
+      let seq = 2;
+      while (addedTags.has(candidate)) {
+        candidate = `${rawTag}-${seq}`;
+        seq += 1;
+      }
+      return candidate;
+    };
+    const connectTimeoutMs = chain.failover.enabled
+      ? chain.failover.timeoutMs
+      : undefined;
+
     chain.hops.forEach((hop, idx) => {
       const activeNode = nodeMap.get(hop.activeNodeId) || nodeMap.get(hop.nodeId);
       if (!activeNode) return;
-      const chainedTag = `${chain.id}-hop${idx + 1}-${activeNode.tag}`;
-      if (!addedTags.has(chainedTag)) {
-        outbounds.push(
-          buildNodeOutbound(activeNode, previousTag, hop.multiplex, hop.paddingEnabled, chainedTag),
-        );
-        addedTags.add(chainedTag);
-      }
 
-      // Include backup failover selector group if configured
-      if (hop.backupNodeIds.length > 0 && chain.failover.enabled) {
-        const backupTags: string[] = [chainedTag];
-        hop.backupNodeIds.forEach((bId) => {
-          const bNode = nodeMap.get(bId);
-          if (!bNode) return;
-          const bTag = `${chain.id}-hop${idx + 1}-bk-${bNode.tag}`;
-          if (!addedTags.has(bTag)) {
-            outbounds.push(
-              buildNodeOutbound(bNode, previousTag, hop.multiplex, hop.paddingEnabled, bTag),
-            );
-            addedTags.add(bTag);
-          }
-          backupTags.push(bTag);
+      // Preserve active node, original primary node (for recovery), and backups without duplicates
+      const seenIds = new Set<string>();
+      const candidateNodes: ProxyNode[] = [];
+      const rawCandidateIds = chain.failover.enabled
+        ? [activeNode.id, hop.nodeId, ...hop.backupNodeIds]
+        : [activeNode.id];
+      rawCandidateIds.forEach((id) => {
+        if (!id || seenIds.has(id)) return;
+        const found = nodeMap.get(id);
+        if (!found) return;
+        seenIds.add(id);
+        candidateNodes.push(found);
+      });
+
+      const candidateTags: string[] = [];
+      candidateNodes.forEach((cNode) => {
+        const prefix = cNode.id === activeNode.id ? '' : 'bk-';
+        const cTag = allocUniqueTag(`${chain.id}-hop${idx + 1}-${prefix}${cNode.tag}`, cNode.id);
+        outbounds.push(
+          buildNodeOutbound(
+            cNode,
+            previousTag,
+            hop.multiplex,
+            hop.paddingEnabled,
+            cTag,
+            connectTimeoutMs,
+          ),
+        );
+        addedTags.add(cTag);
+        candidateTags.push(cTag);
+      });
+
+      // Wrap multi-candidate hops in a fast-switching urltest group
+      if (candidateTags.length > 1 && chain.failover.enabled) {
+        const urltestTag = allocUniqueTag(`${chain.id}-hop${idx + 1}-auto`, `h${idx + 1}`);
+        const intervalSec = Math.max(1, Math.round(chain.failover.probeIntervalSec || 3));
+        const toleranceMs = chain.failover.preferLowJitter ? 30 : 10;
+        outbounds.push({
+          type: 'urltest',
+          tag: urltestTag,
+          outbounds: candidateTags,
+          url: settings.probeUrl,
+          interval: `${intervalSec}s`,
+          tolerance: toleranceMs,
+          idle_timeout: '5m',
+          interrupt_exist_connections: true,
         });
-        const urltestTag = `${chain.id}-hop${idx + 1}-auto`;
-        if (!addedTags.has(urltestTag)) {
-          outbounds.push({
-            type: 'urltest',
-            tag: urltestTag,
-            outbounds: backupTags,
-            url: settings.probeUrl,
-            interval: `${chain.failover.probeIntervalSec}s`,
-            tolerance: 30,
-          });
-          addedTags.add(urltestTag);
-        }
+        addedTags.add(urltestTag);
         previousTag = urltestTag;
       } else {
-        previousTag = chainedTag;
+        previousTag = candidateTags[0];
       }
     });
 
@@ -277,6 +311,25 @@ export function generateSingboxConfig(
   const routingMode = settings.routingMode || 'selected';
   const singboxRules: Array<Record<string, unknown>> = [];
   const remoteDnsRules: Array<Record<string, unknown>> = [];
+  const ruleSetMap = new Map<string, Record<string, unknown>>();
+  const ruleSetDetour = addedTags.has(activeChain.id) ? activeChain.id : 'direct';
+
+  const registerRuleSet = (kind: 'geosite' | 'geoip', name: string): string => {
+    const clean = name.toLowerCase();
+    const tag = `${kind}-${clean}`;
+    if (!ruleSetMap.has(tag)) {
+      const repo = kind === 'geosite' ? 'sing-geosite' : 'sing-geoip';
+      ruleSetMap.set(tag, {
+        tag,
+        type: 'remote',
+        format: 'binary',
+        url: `https://raw.githubusercontent.com/SagerNet/${repo}/rule-set/${tag}.srs`,
+        download_detour: ruleSetDetour,
+        update_interval: '7d',
+      });
+    }
+    return tag;
+  };
 
   rules
     .filter((r) => r.enabled)
@@ -305,6 +358,40 @@ export function generateSingboxConfig(
               ? r.targetChainId
               : activeChain.id;
 
+      // sing-box 1.11+ deprecates legacy geosite/geoip DBs; convert to built-in rules or .srs rule_set
+      if (r.matchType === 'geoip') {
+        const hasPrivate = values.some((v) => v.toLowerCase() === 'private');
+        const otherValues = values.filter((v) => v.toLowerCase() !== 'private');
+        if (hasPrivate) {
+          singboxRules.push({ ip_is_private: true, outbound });
+        }
+        if (otherValues.length > 0) {
+          const tags = otherValues.map((v) => registerRuleSet('geoip', v));
+          singboxRules.push({
+            rule_set: tags.length === 1 ? tags[0] : tags,
+            outbound,
+          });
+        }
+        return;
+      }
+
+      if (r.matchType === 'geosite') {
+        const hasPrivate = values.some((v) => v.toLowerCase() === 'private');
+        const otherValues = values.filter((v) => v.toLowerCase() !== 'private');
+        if (hasPrivate) {
+          singboxRules.push({ domain_suffix: ['local', 'localhost', 'lan'], outbound });
+        }
+        if (otherValues.length > 0) {
+          const tags = otherValues.map((v) => registerRuleSet('geosite', v));
+          const ruleSetVal = tags.length === 1 ? tags[0] : tags;
+          singboxRules.push({ rule_set: ruleSetVal, outbound });
+          if (routingMode === 'selected' && r.action === 'chain') {
+            remoteDnsRules.push({ rule_set: ruleSetVal, server: 'dns-remote' });
+          }
+        }
+        return;
+      }
+
       singboxRules.push({
         [r.matchType]: values.length === 1 ? values[0] : values,
         outbound,
@@ -313,23 +400,49 @@ export function generateSingboxConfig(
       if (
         routingMode === 'selected' &&
         r.action === 'chain' &&
-        (r.matchType === 'domain_suffix' || r.matchType === 'geosite')
+        r.matchType === 'domain_suffix'
       ) {
         remoteDnsRules.push({
-          [r.matchType]: values.length === 1 ? values[0] : values,
+          domain_suffix: values.length === 1 ? values[0] : values,
           server: 'dns-remote',
         });
       }
     });
 
+  const isIpLiteral = (host: string): boolean => {
+    const clean = host.replace(/^\[|\]$/g, '');
+    return /^\d{1,3}(\.\d{1,3}){3}$/.test(clean) || clean.includes(':');
+  };
+  const proxyServerDomains = Array.from(
+    new Set(
+      nodes
+        .map((n) => n.server.trim())
+        .filter((s) => s.length > 0 && !isIpLiteral(s)),
+    ),
+  );
+  const bootstrapDnsRules: Array<Record<string, unknown>> =
+    proxyServerDomains.length > 0
+      ? [{ domain: proxyServerDomains, server: 'dns-direct' }]
+      : [];
+
   const routeFinal = routingMode === 'selected' ? 'direct' : activeChain.id;
   const dnsFinal = routingMode === 'selected' ? 'dns-direct' : 'dns-remote';
-  const dnsRules =
+  const baseDnsRules =
     routingMode === 'selected'
       ? remoteDnsRules
       : routingMode === 'bypass-cn'
-        ? [{ geosite: 'cn', server: 'dns-direct' }]
+        ? [{ rule_set: registerRuleSet('geosite', 'cn'), server: 'dns-direct' }]
         : [];
+  const dnsRules = [...bootstrapDnsRules, ...baseDnsRules];
+
+  const routeSection: Record<string, unknown> = {
+    rules: singboxRules,
+    final: routeFinal,
+    auto_detect_interface: true,
+  };
+  if (ruleSetMap.size > 0) {
+    routeSection.rule_set = Array.from(ruleSetMap.values());
+  }
 
   const config = {
     log: {
@@ -341,7 +454,7 @@ export function generateSingboxConfig(
         {
           tag: 'dns-remote',
           address: settings.dnsRemote,
-          detour: activeChain.id,
+          detour: ruleSetDetour,
         },
         {
           tag: 'dns-direct',
@@ -355,11 +468,7 @@ export function generateSingboxConfig(
     },
     inbounds,
     outbounds,
-    route: {
-      rules: singboxRules,
-      final: routeFinal,
-      auto_detect_interface: true,
-    },
+    route: routeSection,
     experimental: {
       cache_file: {
         enabled: true,
