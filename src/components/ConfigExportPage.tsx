@@ -50,12 +50,12 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
-          node-version: 20
+          node-version: 22
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: \${{ matrix.target }}
-      - run: npm install
-      - run: npx @tauri-apps/cli@2 icon src-tauri/icons/icon.svg
+      - run: npm install --legacy-peer-deps --no-audit --no-fund
+      - run: npx --yes @tauri-apps/cli@2 icon src-tauri/icons/icon.svg -o src-tauri/icons
       - uses: tauri-apps/tauri-action@v0
         env:
           GITHUB_TOKEN: \${{ secrets.GITHUB_TOKEN }}

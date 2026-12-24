@@ -39,8 +39,7 @@ jobs:
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: 20
-          cache: 'npm'
+          node-version: 22
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -53,10 +52,10 @@ jobs:
           workspaces: './src-tauri -> target'
 
       - name: Install frontend dependencies
-        run: npm install
+        run: npm install --legacy-peer-deps --no-audit --no-fund
 
       - name: Generate desktop app icons from SVG
-        run: npx @tauri-apps/cli@2 icon src-tauri/icons/icon.svg
+        run: npx --yes @tauri-apps/cli@2 icon src-tauri/icons/icon.svg -o src-tauri/icons
 
       - name: Build Tauri application and upload Release
         uses: tauri-apps/tauri-action@v0
@@ -70,7 +69,7 @@ jobs:
             - Windows: `.exe` (NSIS 安装包) / `.msi`
             - macOS: `.dmg` (Apple Silicon & Intel)
 
-            提示：使用本地代理转发前，请将对应平台的 `sing-box` 可执行文件放入应用数据目录或 `binaries/` 目录。
+            提示：使用本地代理转发前，请将对应平台的 `sing-box` 可执行文件放入应用数据目录或程序目录。
           releaseDraft: false
           prerelease: false
           args: ${{ matrix.args }}
