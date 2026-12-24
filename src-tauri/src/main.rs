@@ -3,6 +3,7 @@
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::process::{Child, Command};
 use tokio::sync::RwLock;
 use tauri::State;
@@ -76,6 +77,36 @@ async fn disconnect_core(state: State<'_, AppState>) -> Result<(), String> {
     Ok(())
 }
 
+/// 桌面端原生拉取订阅，不受浏览器 CORS 限制，支持可选跳过自签名证书校验（仅纯 IP / 自建订阅使用）
+#[tauri::command]
+async fn fetch_subscription(url: String, allow_insecure: bool) -> Result<String, String> {
+    let trimmed = url.trim();
+    if !trimmed.starts_with("http://") && !trimmed.starts_with("https://") {
+        return Err("仅支持 http:// 或 https:// 协议的订阅链接".into());
+    }
+
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(15))
+        .user_agent("sing-box/1.10 RelayBox/0.1")
+        .danger_accept_invalid_certs(allow_insecure)
+        .build()
+        .map_err(|e| format!("创建网络客户端失败：{e}"))?;
+
+    let resp = client
+        .get(trimmed)
+        .send()
+        .await
+        .map_err(|e| format!("拉取订阅失败：{e}"))?;
+
+    if !resp.status().is_success() {
+        return Err(format!("订阅服务器返回异常状态：HTTP {}", resp.status()));
+    }
+
+    resp.text()
+        .await
+        .map_err(|e| format!("读取响应内容失败：{e}"))
+}
+
 fn main() {
     let runtime = Arc::new(RwLock::new(SingBoxRuntime::new(PathBuf::from(
         "config.active.json",
@@ -85,7 +116,8 @@ fn main() {
         .manage(AppState { runtime })
         .invoke_handler(tauri::generate_handler![
             apply_chain_config,
-            disconnect_core
+            disconnect_core,
+            fetch_subscription
         ])
         .run(tauri::generate_context!())
         .expect("启动 RelayBox 桌面端失败");

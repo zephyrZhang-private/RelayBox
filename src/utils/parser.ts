@@ -292,13 +292,165 @@ function parseSingleUri(raw: string, subscriptionId?: string): ProxyNode | null 
 
 export interface ParseSubscriptionResult {
   nodes: ProxyNode[];
-  detectedFormat: 'sing-box' | 'uri-list' | 'base64';
+  detectedFormat: 'sing-box' | 'clash-meta' | 'uri-list' | 'base64';
   errors: string[];
+}
+
+function unquoteYaml(val: string): string {
+  const s = val.trim();
+  if (
+    (s.startsWith('"') && s.endsWith('"')) ||
+    (s.startsWith("'") && s.endsWith("'"))
+  ) {
+    return s.slice(1, -1);
+  }
+  return s;
+}
+
+function parseClashYamlProxies(yaml: string, subscriptionId?: string): ProxyNode[] {
+  const nodes: ProxyNode[] = [];
+  const lines = yaml.split(/\r?\n/);
+  let inProxies = false;
+  let current: Record<string, string> | null = null;
+
+  const flush = () => {
+    if (!current) return;
+    const rawType = (current.type || '').toLowerCase();
+    const mappedType: ProtocolType | null =
+      rawType === 'ss' || rawType === 'shadowsocks'
+        ? 'shadowsocks'
+        : rawType === 'hy2' || rawType === 'hysteria2'
+          ? 'hysteria2'
+          : (['vless', 'vmess', 'trojan', 'tuic', 'wireguard'] as ProtocolType[]).includes(
+                rawType as ProtocolType,
+              )
+            ? (rawType as ProtocolType)
+            : null;
+    const server = current.server;
+    const port = Number(current.port) || 443;
+    if (mappedType && server) {
+      const name = current.name || `${mappedType}-${server}`;
+      const { region, code } = guessRegion(name);
+      const net = (current.network || 'tcp').toLowerCase();
+      const transport: TransportType =
+        mappedType === 'hysteria2' || mappedType === 'tuic'
+          ? 'quic'
+          : mappedType === 'wireguard'
+            ? 'udp'
+            : (['tcp', 'ws', 'grpc', 'h2', 'quic', 'udp'] as TransportType[]).includes(
+                  net as TransportType,
+                )
+              ? (net as TransportType)
+              : 'tcp';
+
+      const method = current.cipher || current.method;
+      const encryption: EncryptionLayer =
+        mappedType === 'wireguard'
+          ? 'wireguard_noise'
+          : mappedType === 'shadowsocks'
+            ? method && method.includes('2022')
+              ? 'ss2022_aes_256'
+              : 'chacha20_poly1305'
+            : current['public-key'] || current.reality
+              ? 'reality'
+              : 'tls13';
+
+      nodes.push({
+        id: `node-${crypto.randomUUID().slice(0, 8)}`,
+        tag: makeTag(mappedType, server, port),
+        name,
+        region,
+        countryCode: code,
+        protocol: mappedType,
+        server,
+        port,
+        transport,
+        encryption,
+        sni: current.servername || current.sni || server,
+        fingerprint: (current['client-fingerprint'] as ProxyNode['fingerprint']) || 'chrome',
+        uuidOrKey: current.uuid || current.password || current['private-key'] || '',
+        password: current.password || undefined,
+        method: method || undefined,
+        publicKey: current['public-key'] || undefined,
+        shortId: current['short-id'] || undefined,
+        muxEnabled: !['hysteria2', 'tuic', 'wireguard'].includes(mappedType),
+        udpSupported: current.udp !== 'false',
+        latencyMs: Math.round(28 + Math.random() * 90),
+        jitterMs: Number((1.2 + Math.random() * 3.4).toFixed(1)),
+        lossPercent: 0,
+        status: 'online',
+        lastCheckedAt: nowTimeStr(),
+        subscriptionId,
+        bandwidthUsedGb: 0,
+        keepAliveMs: 3200,
+        consecutiveFailures: 0,
+      });
+    }
+    current = null;
+  };
+
+  for (const rawLine of lines) {
+    const trimmed = rawLine.trim();
+    if (!trimmed || trimmed.startsWith('#')) continue;
+
+    if (/^proxies:\s*$/.test(trimmed)) {
+      inProxies = true;
+      continue;
+    }
+
+    if (inProxies && /^[a-zA-Z][\w-]*:/.test(rawLine) && !rawLine.startsWith(' ')) {
+      // Exited proxies block into another top-level YAML key
+      flush();
+      inProxies = false;
+      continue;
+    }
+
+    if (!inProxies) continue;
+
+    // Inline flow-style YAML entry: - { name: ..., type: ..., server: ..., port: ... }
+    if (trimmed.startsWith('- {') && trimmed.endsWith('}')) {
+      flush();
+      const inner = trimmed.slice(3, -1);
+      const obj: Record<string, string> = {};
+      inner.split(',').forEach((pair) => {
+        const idx = pair.indexOf(':');
+        if (idx > 0) {
+          const k = pair.slice(0, idx).trim();
+          const v = unquoteYaml(pair.slice(idx + 1));
+          obj[k] = v;
+        }
+      });
+      current = obj;
+      flush();
+      continue;
+    }
+
+    if (trimmed.startsWith('- ')) {
+      flush();
+      current = {};
+      const rest = trimmed.slice(2);
+      const idx = rest.indexOf(':');
+      if (idx > 0) {
+        current[rest.slice(0, idx).trim()] = unquoteYaml(rest.slice(idx + 1));
+      }
+      continue;
+    }
+
+    if (current) {
+      const idx = trimmed.indexOf(':');
+      if (idx > 0) {
+        current[trimmed.slice(0, idx).trim()] = unquoteYaml(trimmed.slice(idx + 1));
+      }
+    }
+  }
+
+  flush();
+  return nodes;
 }
 
 /**
  * Parses share links (vless/vmess/trojan/ss/hysteria2/tuic), Base64 payloads,
- * or sing-box JSON outbounds directly on the client side.
+ * Clash/Mihomo YAML proxies, or sing-box JSON outbounds directly on the client side.
  */
 export function parseSubscriptionPayload(
   rawInput: string,
@@ -309,6 +461,41 @@ export function parseSubscriptionPayload(
 
   if (!input) {
     return { nodes: [], detectedFormat: 'uri-list', errors: ['输入内容为空'] };
+  }
+
+  // Detect HTML verification / error page
+  if (/^<!doctype\s+html|^<html[\s>]/i.test(input) || /<body[\s>]/i.test(input.slice(0, 800))) {
+    return {
+      nodes: [],
+      detectedFormat: 'uri-list',
+      errors: [
+        '该链接返回的是 HTML 网页而非节点订阅内容（例如人机验证页或错误页）。请先在浏览器打开链接完成验证，或携带客户端 User-Agent（如 sing-box / clash-verge）获取订阅原文后再粘贴。',
+      ],
+    };
+  }
+
+  // Detect bare subscription URL pasted into payload box
+  if (/^https?:\/\/\S+$/i.test(input)) {
+    return {
+      nodes: [],
+      detectedFormat: 'uri-list',
+      errors: [
+        '检测到你粘贴的是订阅链接 URL，请填入上方的「订阅 URL」输入框后拉取，或在桌面端 Tauri 应用内直接拉取。',
+      ],
+    };
+  }
+
+  // Try Clash / Mihomo YAML
+  if (/^proxies:\s*$/m.test(input)) {
+    const yamlNodes = parseClashYamlProxies(input, subscriptionId);
+    if (yamlNodes.length > 0) {
+      return { nodes: yamlNodes, detectedFormat: 'clash-meta', errors };
+    }
+    return {
+      nodes: [],
+      detectedFormat: 'clash-meta',
+      errors: ['检测到 Clash YAML，但未解析出支持的代理节点'],
+    };
   }
 
   // Try sing-box JSON first
@@ -369,7 +556,7 @@ export function parseSubscriptionPayload(
     return { nodes: [], detectedFormat: 'sing-box', errors };
   }
 
-  // Try raw URI list
+  // Try raw URI list or Base64 blob
   let lines = input.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
   let detectedFormat: 'uri-list' | 'base64' = 'uri-list';
 

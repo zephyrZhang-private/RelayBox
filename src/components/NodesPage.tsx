@@ -65,6 +65,8 @@ export function NodesPage({
   const [subPayload, setSubPayload] = useState('');
   const [importError, setImportError] = useState<string | null>(null);
   const [fetchingUrl, setFetchingUrl] = useState(false);
+  const [allowInsecure, setAllowInsecure] = useState(false);
+  const [curlHint, setCurlHint] = useState<string | null>(null);
 
   // Add manual node modal state
   const [addNodeOpen, setAddNodeOpen] = useState(false);
@@ -104,20 +106,56 @@ export function NodesPage({
   const handleImportSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setImportError(null);
+    setCurlHint(null);
 
+    let targetUrl = subUrl.trim();
     let payloadToParse = subPayload.trim();
 
-    if (!payloadToParse && subUrl.trim()) {
+    // If user pasted a single http(s) URL into the payload textarea, fetch it as a URL
+    if (!targetUrl && /^https?:\/\/\S+$/i.test(payloadToParse)) {
+      targetUrl = payloadToParse;
+      setSubUrl(targetUrl);
+      setSubPayload('');
+      payloadToParse = '';
+    }
+
+    if (!payloadToParse && targetUrl) {
       setFetchingUrl(true);
+      const tauriInternals = (
+        window as unknown as {
+          __TAURI_INTERNALS__?: {
+            invoke: <T>(cmd: string, args?: Record<string, unknown>) => Promise<T>;
+          };
+        }
+      ).__TAURI_INTERNALS__;
+
       try {
-        const res = await fetch(subUrl.trim());
-        if (!res.ok) throw new Error(`HTTP ${res.status}`);
-        payloadToParse = await res.text();
-      } catch {
+        if (tauriInternals?.invoke) {
+          payloadToParse = await tauriInternals.invoke<string>('fetch_subscription', {
+            url: targetUrl,
+            allowInsecure,
+          });
+        } else {
+          const res = await fetch(targetUrl);
+          if (!res.ok) throw new Error(`HTTP ${res.status}`);
+          payloadToParse = await res.text();
+        }
+      } catch (err) {
         setFetchingUrl(false);
-        setImportError(
-          '浏览器环境受跨域 (CORS) 限制无法直接拉取该链接，请粘贴订阅原文、分享链接或使用下方示例一键体验；桌面版 Tauri (Rust) 可直接无限制拉取。',
-        );
+        const msg = err instanceof Error ? err.message : String(err);
+        if (tauriInternals?.invoke) {
+          setImportError(
+            `${msg}。如果该链接为纯 IP 或自签名 HTTPS 证书，请勾选下方「允许跳过 HTTPS 证书校验」后重试。`,
+          );
+        } else {
+          const isIpHttps = /^https:\/\/\d{1,3}(\.\d{1,3}){3}/.test(targetUrl);
+          setImportError(
+            isIpHttps
+              ? '浏览器无法直接拉取纯 IP HTTPS 链接（跨域 CORS 或自签名证书被拦截）。桌面版 Tauri (Windows/macOS) 已内置 Rust 拉取通道；当前网页版请用终端拉取后粘贴原文：'
+              : '浏览器环境受跨域 (CORS) 限制无法直接拉取该链接。桌面版 Tauri 已内置原生拉取；当前网页版请粘贴订阅原文，或用终端命令获取后粘贴：',
+          );
+          setCurlHint(`curl -k -L -A "sing-box/1.10" "${targetUrl}"`);
+        }
         return;
       } finally {
         setFetchingUrl(false);
@@ -135,7 +173,7 @@ export function NodesPage({
     const newSub: SubscriptionSource = {
       id: subId,
       name: subName.trim() || `导入订阅 (${parsed.detectedFormat})`,
-      url: subUrl.trim() || 'manual-import://local-payload',
+      url: targetUrl || 'manual-import://local-payload',
       format: parsed.detectedFormat,
       nodeCount: parsed.nodes.length,
       autoUpdateHours: 12,
@@ -150,6 +188,7 @@ export function NodesPage({
     setSubUrl('');
     setSubPayload('');
     setImportError(null);
+    setCurlHint(null);
   };
 
   const handleManualNodeSubmit = (e: React.FormEvent) => {
@@ -526,16 +565,26 @@ export function NodesPage({
 
               <div>
                 <label className="block text-xs text-slate-500 dark:text-slate-400 mb-1">
-                  或直接粘贴分享链接 / Base64 / sing-box JSON
+                  或直接粘贴分享链接 / Base64 / Clash YAML / sing-box JSON
                 </label>
                 <textarea
                   rows={5}
                   value={subPayload}
                   onChange={(e) => setSubPayload(e.target.value)}
-                  placeholder="支持 vless://, vmess://, trojan://, ss://, hysteria2://, tuic:// 或 Base64 订阅内容..."
+                  placeholder="支持 vless://, vmess://, trojan://, ss://, hysteria2://, tuic://, Base64, Clash YAML 或 sing-box JSON..."
                   className="w-full px-3 py-2 text-xs font-mono rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-[#0B0F17] text-slate-900 dark:text-slate-100"
                 />
               </div>
+
+              <label className="flex items-center gap-2 text-[11.5px] text-slate-600 dark:text-slate-300 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={allowInsecure}
+                  onChange={(e) => setAllowInsecure(e.target.checked)}
+                  className="accent-blue-600"
+                />
+                <span>允许跳过 HTTPS 证书校验（桌面端拉取纯 IP 或自签名证书订阅时勾选）</span>
+              </label>
 
               <div className="space-y-2">
                 <div className="text-[11px] text-slate-500 dark:text-slate-400">
@@ -551,6 +600,7 @@ export function NodesPage({
                         setSubUrl(preset.url);
                         setSubPayload(preset.payload);
                         setImportError(null);
+                        setCurlHint(null);
                       }}
                       className="px-2.5 py-1.5 text-[11px] rounded-md border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-300 hover:border-blue-500 hover:text-blue-600 dark:hover:text-blue-400"
                     >
@@ -561,8 +611,20 @@ export function NodesPage({
               </div>
 
               {importError && (
-                <div className="rounded-lg bg-red-500/10 border border-red-500/25 px-3 py-2 text-xs text-red-600 dark:text-red-400">
-                  {importError}
+                <div className="rounded-lg bg-red-500/10 border border-red-500/25 px-3 py-2.5 text-xs text-red-600 dark:text-red-400 space-y-2">
+                  <div>{importError}</div>
+                  {curlHint && (
+                    <div className="flex items-center justify-between gap-2 rounded bg-slate-950/80 px-2.5 py-1.5 font-mono text-[11px] text-slate-200 overflow-x-auto">
+                      <code className="whitespace-nowrap">{curlHint}</code>
+                      <button
+                        type="button"
+                        onClick={() => navigator.clipboard?.writeText(curlHint)}
+                        className="shrink-0 text-blue-400 hover:text-blue-300 font-sans text-[11px]"
+                      >
+                        复制
+                      </button>
+                    </div>
+                  )}
                 </div>
               )}
 
