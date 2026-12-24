@@ -456,7 +456,7 @@ export const SEED_SETTINGS: ClientSettings = {
   strictRoute: false,
   dnsRemote: 'https://1.1.1.1/dns-query',
   dnsDirect: 'https://223.5.5.5/dns-query',
-  probeUrl: 'https://www.gstatic.com/generate_204',
+  probeUrl: 'https://cp.cloudflare.com/generate_204',
   probeConcurrency: 6,
   autoStart: true,
   systemProxy: true,

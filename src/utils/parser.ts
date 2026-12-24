@@ -40,6 +40,32 @@ function guessRegion(name: string): { region: string; code: string } {
   return { region: '国际', code: 'GL' };
 }
 
+function normalizeServerPorts(raw?: string | string[]): string[] | undefined {
+  if (!raw) return undefined;
+  const items = Array.isArray(raw) ? raw : String(raw).split(',');
+  const cleaned = items
+    .map((s) => s.trim().replace(/-/g, ':'))
+    .filter((s) => /^\d+(:\d+)?$/.test(s));
+  return cleaned.length > 0 ? cleaned : undefined;
+}
+
+function parseBoolParam(val: string | null | undefined): boolean {
+  if (!val) return false;
+  const s = val.trim().toLowerCase();
+  return s === '1' || s === 'true' || s === 'yes';
+}
+
+function normalizeTransport(raw?: string | null): TransportType {
+  const t = (raw || 'tcp').trim().toLowerCase();
+  if (t === 'http') return 'h2';
+  if (t === 'httpupgrade') return 'httpupgrade';
+  return (['tcp', 'ws', 'grpc', 'h2', 'quic', 'udp'] as TransportType[]).includes(
+    t as TransportType,
+  )
+    ? (t as TransportType)
+    : 'tcp';
+}
+
 function parseSingleUri(raw: string, subscriptionId?: string): ProxyNode | null {
   const line = raw.trim();
   if (!line || line.startsWith('#')) return null;
@@ -50,13 +76,15 @@ function parseSingleUri(raw: string, subscriptionId?: string): ProxyNode | null 
       const name = decodeURIComponent(url.hash.slice(1) || `VLESS ${url.hostname}`);
       const params = url.searchParams;
       const security = (params.get('security') || 'tls').toLowerCase();
-      const rawType = (params.get('type') || 'tcp').toLowerCase() as TransportType;
+      const transport = normalizeTransport(params.get('type'));
       const encryption: EncryptionLayer =
         security === 'reality' ? 'reality' : security === 'none' ? 'none' : 'tls13';
       const flow = params.get('flow') || undefined;
       const alpnParam = params.get('alpn');
+      const wsHost = params.get('host') || undefined;
+      const sniParam = params.get('sni') || params.get('peer') || undefined;
       const allowInsecure =
-        params.get('allowInsecure') === '1' || params.get('insecure') === '1';
+        parseBoolParam(params.get('allowInsecure')) || parseBoolParam(params.get('insecure'));
       const { region, code } = guessRegion(name);
 
       return {
@@ -68,17 +96,19 @@ function parseSingleUri(raw: string, subscriptionId?: string): ProxyNode | null 
         protocol: 'vless',
         server: url.hostname,
         port: Number(url.port) || 443,
-        transport: ['tcp', 'ws', 'grpc', 'h2', 'quic', 'udp'].includes(rawType) ? rawType : 'tcp',
+        transport,
         encryption,
-        sni: params.get('sni') || (encryption !== 'none' ? url.hostname : undefined),
-        fingerprint: (params.get('fp') as ProxyNode['fingerprint']) || (encryption === 'reality' ? 'chrome' : undefined),
-        uuidOrKey: url.username,
+        sni: sniParam || wsHost || (encryption !== 'none' ? url.hostname : undefined),
+        fingerprint:
+          (params.get('fp') as ProxyNode['fingerprint']) ||
+          (encryption === 'reality' ? 'chrome' : undefined),
+        uuidOrKey: decodeURIComponent(url.username),
         publicKey: params.get('pbk') || undefined,
         shortId: params.get('sid') || undefined,
         alpn: alpnParam ? alpnParam.split(',').map((s) => s.trim()).filter(Boolean) : undefined,
         flow,
         wsPath: params.get('path') ? decodeURIComponent(params.get('path')!) : undefined,
-        wsHost: params.get('host') || undefined,
+        wsHost,
         grpcServiceName: params.get('serviceName') || undefined,
         allowInsecure: allowInsecure || undefined,
         muxEnabled: false,
@@ -102,8 +132,10 @@ function parseSingleUri(raw: string, subscriptionId?: string): ProxyNode | null 
       const { region, code } = guessRegion(name);
       const params = url.searchParams;
       const alpnParam = params.get('alpn');
+      const wsHost = params.get('host') || undefined;
+      const sniParam = params.get('sni') || params.get('peer') || undefined;
       const allowInsecure =
-        params.get('allowInsecure') === '1' || params.get('insecure') === '1';
+        parseBoolParam(params.get('allowInsecure')) || parseBoolParam(params.get('insecure'));
       return {
         id: `node-${crypto.randomUUID().slice(0, 8)}`,
         tag: makeTag('trojan', url.hostname, Number(url.port) || 443),
@@ -113,13 +145,13 @@ function parseSingleUri(raw: string, subscriptionId?: string): ProxyNode | null 
         protocol: 'trojan',
         server: url.hostname,
         port: Number(url.port) || 443,
-        transport: ((params.get('type') || 'tcp').toLowerCase() as TransportType) || 'tcp',
+        transport: normalizeTransport(params.get('type')),
         encryption: params.get('security') === 'none' ? 'none' : 'tls13',
-        sni: params.get('sni') || url.hostname,
+        sni: sniParam || wsHost || url.hostname,
         fingerprint: (params.get('fp') as ProxyNode['fingerprint']) || undefined,
         alpn: alpnParam ? alpnParam.split(',').map((s) => s.trim()).filter(Boolean) : undefined,
         wsPath: params.get('path') ? decodeURIComponent(params.get('path')!) : undefined,
-        wsHost: params.get('host') || undefined,
+        wsHost,
         grpcServiceName: params.get('serviceName') || undefined,
         allowInsecure: allowInsecure || undefined,
         uuidOrKey: decodeURIComponent(url.username),
@@ -144,8 +176,14 @@ function parseSingleUri(raw: string, subscriptionId?: string): ProxyNode | null 
       const name = decodeURIComponent(url.hash.slice(1) || `Hysteria2 ${url.hostname}`);
       const { region, code } = guessRegion(name);
       const params = url.searchParams;
-      const allowInsecure =
-        params.get('insecure') === '1' || params.get('allowInsecure') === '1';
+      const insecureParam = (params.get('insecure') || params.get('allowInsecure') || '').toLowerCase();
+      const allowInsecure = insecureParam === '1' || insecureParam === 'true';
+      const userPart = decodeURIComponent(url.username);
+      const passPart = url.password ? decodeURIComponent(url.password) : '';
+      const fullPassword = passPart ? `${userPart}:${passPart}` : userPart;
+      const obfsType = params.get('obfs') || undefined;
+      const obfsPassword = params.get('obfs-password') || undefined;
+      const serverPorts = normalizeServerPorts(params.get('mport') || undefined);
       return {
         id: `node-${crypto.randomUUID().slice(0, 8)}`,
         tag: makeTag('hy2', url.hostname, Number(url.port) || 443),
@@ -161,8 +199,11 @@ function parseSingleUri(raw: string, subscriptionId?: string): ProxyNode | null 
         alpn: params.get('alpn')
           ? params.get('alpn')!.split(',').map((s) => s.trim()).filter(Boolean)
           : ['h3'],
+        obfsType: obfsType && obfsType !== 'none' ? obfsType : undefined,
+        obfsPassword,
+        serverPorts,
         allowInsecure: allowInsecure || undefined,
-        uuidOrKey: decodeURIComponent(url.username),
+        uuidOrKey: fullPassword,
         muxEnabled: false,
         udpSupported: true,
         latencyMs: null,
@@ -270,10 +311,7 @@ function parseSingleUri(raw: string, subscriptionId?: string): ProxyNode | null 
       const name = String(obj.ps || `VMess ${server}`);
       const { region, code } = guessRegion(name);
       const tlsEnabled = String(obj.tls || '').toLowerCase() === 'tls';
-      const net = String(obj.net || 'tcp').toLowerCase();
-      const transport: TransportType = ['tcp', 'ws', 'grpc', 'h2', 'quic', 'udp'].includes(net)
-        ? (net as TransportType)
-        : 'tcp';
+      const transport = normalizeTransport(String(obj.net || 'tcp'));
       const alpnStr = obj.alpn ? String(obj.alpn) : '';
       return {
         id: `node-${crypto.randomUUID().slice(0, 8)}`,
@@ -332,10 +370,10 @@ function parseSingleUri(raw: string, subscriptionId?: string): ProxyNode | null 
           ? url.searchParams.get('alpn')!.split(',').map((s) => s.trim()).filter(Boolean)
           : ['h3'],
         allowInsecure:
-          url.searchParams.get('allow_insecure') === '1' ||
-          url.searchParams.get('insecure') === '1' ||
+          parseBoolParam(url.searchParams.get('allow_insecure')) ||
+          parseBoolParam(url.searchParams.get('insecure')) ||
           undefined,
-        uuidOrKey: url.username,
+        uuidOrKey: decodeURIComponent(url.username),
         password: decodeURIComponent(url.password),
         muxEnabled: false,
         udpSupported: true,
@@ -561,7 +599,11 @@ function splitTopLevelComma(input: string): string[] {
   return parts;
 }
 
-function flattenYamlFlowObject(raw: string, target: Record<string, string>): void {
+function flattenYamlFlowObject(
+  raw: string,
+  target: Record<string, string>,
+  prefix = '',
+): void {
   const trimmed = raw.trim();
   if (!trimmed.startsWith('{') || !trimmed.endsWith('}')) return;
   const inner = trimmed.slice(1, -1);
@@ -570,10 +612,11 @@ function flattenYamlFlowObject(raw: string, target: Record<string, string>): voi
     if (idx <= 0) continue;
     const k = pair.slice(0, idx).trim();
     const v = pair.slice(idx + 1).trim();
+    const fullKey = prefix ? `${prefix}.${k}` : k;
     if (v.startsWith('{') && v.endsWith('}')) {
-      flattenYamlFlowObject(v, target);
+      flattenYamlFlowObject(v, target, fullKey);
     } else {
-      target[k] = unquoteYaml(v);
+      target[fullKey] = unquoteYaml(v);
     }
   }
 }
@@ -592,7 +635,8 @@ function parseClashYamlProxies(yaml: string, subscriptionId?: string): ProxyNode
   const lines = yaml.split(/\r?\n/);
   let inProxies = false;
   let current: Record<string, string> | null = null;
-  let lastKey = '';
+  let itemIndent = -1;
+  let scopeStack: Array<{ indent: number; key: string }> = [];
 
   const flush = () => {
     if (!current) return;
@@ -612,19 +656,18 @@ function parseClashYamlProxies(yaml: string, subscriptionId?: string): ProxyNode
     if (mappedType && server) {
       const name = current.name || `${mappedType}-${server}`;
       const { region, code } = guessRegion(name);
-      const net = (current.network || 'tcp').toLowerCase();
       const transport: TransportType =
         mappedType === 'hysteria2' || mappedType === 'tuic'
           ? 'quic'
           : mappedType === 'wireguard'
             ? 'udp'
-            : (['tcp', 'ws', 'grpc', 'h2', 'quic', 'udp'] as TransportType[]).includes(
-                  net as TransportType,
-                )
-              ? (net as TransportType)
-              : 'tcp';
+            : normalizeTransport(current.network);
 
       const method = current.cipher || current.method;
+      const publicKey =
+        current['reality-opts.public-key'] || current['public-key'] || undefined;
+      const shortId =
+        current['reality-opts.short-id'] || current['short-id'] || undefined;
       const tlsDisabled =
         current.tls === 'false' && mappedType !== 'hysteria2' && mappedType !== 'tuic';
       const encryption: EncryptionLayer =
@@ -634,13 +677,48 @@ function parseClashYamlProxies(yaml: string, subscriptionId?: string): ProxyNode
             ? method && method.includes('2022')
               ? 'ss2022_aes_256'
               : 'chacha20_poly1305'
-            : current['public-key'] || current.reality
+            : publicKey || current.reality
               ? 'reality'
               : tlsDisabled
                 ? 'none'
                 : 'tls13';
 
       const parsedAlpn = current.alpn ? parseYamlListValue(current.alpn) : undefined;
+      const wsHost =
+        current['ws-opts.headers.Host'] ||
+        current['ws-opts.headers.host'] ||
+        current['h2-opts.host'] ||
+        current['http-opts.headers.Host'] ||
+        current['http-opts.headers.host'] ||
+        current.Host ||
+        current.host ||
+        undefined;
+      const normalizedWsHost = wsHost
+        ? parseYamlListValue(wsHost)?.[0] || wsHost
+        : undefined;
+      const rawWsPath =
+        current['ws-opts.path'] ||
+        current['h2-opts.path'] ||
+        current['http-opts.path'] ||
+        current.path ||
+        undefined;
+      const wsPath = rawWsPath ? parseYamlListValue(rawWsPath)?.[0] || rawWsPath : undefined;
+      const grpcServiceName =
+        current['grpc-opts.grpc-service-name'] ||
+        current['grpc-service-name'] ||
+        current.serviceName ||
+        undefined;
+      const obfsType =
+        mappedType === 'hysteria2'
+          ? current['obfs.type'] || current.obfs || undefined
+          : undefined;
+      const obfsPassword =
+        mappedType === 'hysteria2'
+          ? current['obfs.password'] || current['obfs-password'] || undefined
+          : undefined;
+      const skipVerify =
+        parseBoolParam(current['skip-cert-verify']) ||
+        parseBoolParam(current.insecure);
 
       nodes.push({
         id: `node-${crypto.randomUUID().slice(0, 8)}`,
@@ -655,7 +733,7 @@ function parseClashYamlProxies(yaml: string, subscriptionId?: string): ProxyNode
         encryption,
         sni:
           encryption !== 'none'
-            ? current.servername || current.sni || server
+            ? current.servername || current.sni || normalizedWsHost || server
             : undefined,
         fingerprint:
           (current['client-fingerprint'] as ProxyNode['fingerprint']) ||
@@ -663,14 +741,20 @@ function parseClashYamlProxies(yaml: string, subscriptionId?: string): ProxyNode
         uuidOrKey: current.uuid || current.password || current['private-key'] || '',
         password: mappedType === 'tuic' ? current.password || undefined : undefined,
         method: method || undefined,
-        publicKey: current['public-key'] || undefined,
-        shortId: current['short-id'] || undefined,
+        publicKey,
+        shortId,
         alpn: parsedAlpn,
         flow: current.flow || undefined,
-        wsPath: current.path || undefined,
-        wsHost: current.Host || current.host || undefined,
-        grpcServiceName: current['grpc-service-name'] || undefined,
-        allowInsecure: current['skip-cert-verify'] === 'true' || undefined,
+        wsPath,
+        wsHost: normalizedWsHost,
+        grpcServiceName,
+        obfsType: obfsType && obfsType !== 'none' ? obfsType : undefined,
+        obfsPassword,
+        serverPorts:
+          mappedType === 'hysteria2' && current.ports
+            ? normalizeServerPorts(current.ports)
+            : undefined,
+        allowInsecure: skipVerify || undefined,
         muxEnabled: false,
         udpSupported: current.udp !== 'false',
         latencyMs: null,
@@ -686,19 +770,22 @@ function parseClashYamlProxies(yaml: string, subscriptionId?: string): ProxyNode
       });
     }
     current = null;
-    lastKey = '';
+    scopeStack = [];
+    itemIndent = -1;
   };
 
   for (const rawLine of lines) {
     const trimmed = rawLine.trim();
     if (!trimmed || trimmed.startsWith('#')) continue;
 
+    const indent = rawLine.search(/\S|$/);
+
     if (/^proxies:\s*$/.test(trimmed)) {
       inProxies = true;
       continue;
     }
 
-    if (inProxies && /^[a-zA-Z][\w-]*:/.test(rawLine) && !rawLine.startsWith(' ')) {
+    if (inProxies && indent === 0 && /^[a-zA-Z][\w-]*:/.test(trimmed)) {
       flush();
       inProxies = false;
       continue;
@@ -706,7 +793,7 @@ function parseClashYamlProxies(yaml: string, subscriptionId?: string): ProxyNode
 
     if (!inProxies) continue;
 
-    // Inline flow-style YAML entry: - { name: ..., type: ..., reality-opts: { ... } }
+    // Inline flow-style YAML entry: - { name: ..., type: ..., obfs: { type: ..., password: ... } }
     if (trimmed.startsWith('- {') && trimmed.endsWith('}')) {
       flush();
       const obj: Record<string, string> = {};
@@ -719,21 +806,25 @@ function parseClashYamlProxies(yaml: string, subscriptionId?: string): ProxyNode
     if (trimmed.startsWith('- ')) {
       const rest = trimmed.slice(2).trim();
       const colonIdx = rest.indexOf(':');
-      // Handle YAML list item belonging to a property like `alpn:\n - h3`
-      if (colonIdx === -1 && current && lastKey === 'alpn') {
-        const prevAlpn = current.alpn ? parseYamlListValue(current.alpn) || [] : [];
-        prevAlpn.push(unquoteYaml(rest));
-        current.alpn = `[${prevAlpn.join(',')}]`;
+      // List item belonging to a nested YAML key like `alpn:\n - h3` or `host:\n - a.com`
+      if (current && colonIdx === -1 && scopeStack.length > 0 && indent >= itemIndent) {
+        const listKey = scopeStack.map((s) => s.key).join('.');
+        const prev = current[listKey] ? parseYamlListValue(current[listKey]) || [] : [];
+        prev.push(unquoteYaml(rest));
+        current[listKey] = `[${prev.join(',')}]`;
         continue;
       }
       flush();
       current = {};
+      itemIndent = indent;
+      scopeStack = [];
       if (colonIdx > 0) {
         const k = rest.slice(0, colonIdx).trim();
         const v = rest.slice(colonIdx + 1).trim();
-        lastKey = k;
         if (v.startsWith('{') && v.endsWith('}')) {
-          flattenYamlFlowObject(v, current);
+          flattenYamlFlowObject(v, current, k);
+        } else if (v === '') {
+          scopeStack.push({ indent: indent + 2, key: k });
         } else {
           current[k] = unquoteYaml(v);
         }
@@ -742,15 +833,21 @@ function parseClashYamlProxies(yaml: string, subscriptionId?: string): ProxyNode
     }
 
     if (current) {
+      while (scopeStack.length > 0 && indent <= scopeStack[scopeStack.length - 1].indent) {
+        scopeStack.pop();
+      }
       const idx = trimmed.indexOf(':');
       if (idx > 0) {
         const k = trimmed.slice(0, idx).trim();
         const v = trimmed.slice(idx + 1).trim();
-        lastKey = k;
+        const prefix = scopeStack.map((s) => s.key).join('.');
+        const fullKey = prefix ? `${prefix}.${k}` : k;
         if (v.startsWith('{') && v.endsWith('}')) {
-          flattenYamlFlowObject(v, current);
-        } else if (v !== '') {
-          current[k] = unquoteYaml(v);
+          flattenYamlFlowObject(v, current, fullKey);
+        } else if (v === '') {
+          scopeStack.push({ indent, key: k });
+        } else {
+          current[fullKey] = unquoteYaml(v);
         }
       }
     }
@@ -889,7 +986,7 @@ export function parseSubscriptionPayload(
           protocol: type,
           server: String(ob.server),
           port: Number(ob.server_port) || 443,
-          transport: (['tcp', 'ws', 'grpc', 'h2', 'quic', 'udp'].includes(transType) ? transType : 'tcp') as TransportType,
+          transport: normalizeTransport(transType),
           encryption,
           sni: tls.server_name ? String(tls.server_name) : undefined,
           fingerprint: utls.fingerprint ? (String(utls.fingerprint) as ProxyNode['fingerprint']) : undefined,
@@ -902,8 +999,26 @@ export function parseSubscriptionPayload(
           alpn: Array.isArray(tls.alpn) ? tls.alpn.map(String) : undefined,
           flow,
           wsPath: trans.path ? String(trans.path) : undefined,
-          wsHost: headers.Host ? String(headers.Host) : undefined,
+          wsHost: headers.Host
+            ? String(headers.Host)
+            : headers.host
+              ? String(headers.host)
+              : trans.host
+                ? String(trans.host)
+                : undefined,
           grpcServiceName: trans.service_name ? String(trans.service_name) : undefined,
+          obfsType:
+            type === 'hysteria2' && (ob.obfs as { type?: string } | undefined)?.type
+              ? String((ob.obfs as { type?: string }).type)
+              : undefined,
+          obfsPassword:
+            type === 'hysteria2' && (ob.obfs as { password?: string } | undefined)?.password
+              ? String((ob.obfs as { password?: string }).password)
+              : undefined,
+          serverPorts:
+            type === 'hysteria2' && Array.isArray(ob.server_ports)
+              ? normalizeServerPorts(ob.server_ports.map(String))
+              : undefined,
           allowInsecure: Boolean(tls.insecure) || undefined,
           uuidOrKey: String(ob.uuid || ob.password || ob.private_key || ''),
           password: type === 'tuic' && ob.password ? String(ob.password) : undefined,

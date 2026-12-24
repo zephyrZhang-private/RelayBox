@@ -151,6 +151,49 @@ try {
     const stat = fs.statSync(destBin);
     console.log(`Bundled ${destBin} (${(stat.size / 1024 / 1024).toFixed(2)} MB)`);
   }
+
+  // Also bundle official CN binary rule sets so bypass-cn works offline with zero 403 startup errors
+  const ruleSets = [
+    {
+      file: 'geosite-cn.srs',
+      urls: [
+        'https://cdn.jsdelivr.net/gh/SagerNet/sing-geosite@rule-set/geosite-cn.srs',
+        'https://raw.githubusercontent.com/SagerNet/sing-geosite/rule-set/geosite-cn.srs',
+      ],
+    },
+    {
+      file: 'geoip-cn.srs',
+      urls: [
+        'https://cdn.jsdelivr.net/gh/SagerNet/sing-geoip@rule-set/geoip-cn.srs',
+        'https://raw.githubusercontent.com/SagerNet/sing-geoip/rule-set/geoip-cn.srs',
+      ],
+    },
+  ];
+  for (const rs of ruleSets) {
+    const outPath = path.join(destDir, rs.file);
+    let ok = false;
+    for (const rsUrl of rs.urls) {
+      try {
+        console.log(`Downloading rule-set ${rs.file} from ${rsUrl}`);
+        const res = await fetch(rsUrl, {
+          redirect: 'follow',
+          headers: { 'User-Agent': 'RelayBox-CI/0.1' },
+        });
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const buf = Buffer.from(await res.arrayBuffer());
+        if (buf.length < 10_000) throw new Error(`Unexpectedly small file (${buf.length} bytes)`);
+        fs.writeFileSync(outPath, buf);
+        console.log(`Bundled ${outPath} (${(buf.length / 1024).toFixed(1)} KB)`);
+        ok = true;
+        break;
+      } catch (err) {
+        console.warn(`Rule-set fetch failed (${rsUrl}): ${err instanceof Error ? err.message : err}`);
+      }
+    }
+    if (!ok) {
+      console.warn(`Could not pre-bundle ${rs.file}; runtime will fall back to remote CDN mirror.`);
+    }
+  }
 } finally {
   fs.rmSync(tmpDir, { recursive: true, force: true });
 }

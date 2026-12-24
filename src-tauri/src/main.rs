@@ -494,6 +494,82 @@ async fn get_core_status(app: AppHandle, state: State<'_, AppState>) -> Result<C
     })
 }
 
+fn find_bundled_rule_set(app: &AppHandle, filename: &str) -> Option<PathBuf> {
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Ok(res_dir) = app.path().resource_dir() {
+        candidates.push(res_dir.join("resources").join(filename));
+        candidates.push(res_dir.join(filename));
+    }
+    if let Ok(exe_path) = std::env::current_exe() {
+        if let Some(dir) = exe_path.parent() {
+            candidates.push(dir.join("resources").join(filename));
+            candidates.push(dir.join(filename));
+        }
+    }
+    if let Ok(data_dir) = app.path().app_data_dir() {
+        candidates.push(data_dir.join("rule_sets").join(filename));
+    }
+    candidates.into_iter().find(|p| p.is_file())
+}
+
+fn rewrite_bundled_rule_sets(app: &AppHandle, config_json: &str) -> String {
+    let Ok(mut val) = serde_json::from_str::<serde_json::Value>(config_json) else {
+        return config_json.to_string();
+    };
+    let Ok(data_dir) = app.path().app_data_dir() else {
+        return config_json.to_string();
+    };
+    let rs_dir = data_dir.join("rule_sets");
+    let Some(rule_sets) = val
+        .get_mut("route")
+        .and_then(|r| r.get_mut("rule_set"))
+        .and_then(|rs| rs.as_array_mut())
+    else {
+        return config_json.to_string();
+    };
+
+    let mut changed = false;
+    for entry in rule_sets.iter_mut() {
+        let Some(tag) = entry.get("tag").and_then(|t| t.as_str()).map(|s| s.to_string()) else {
+            continue;
+        };
+        if !tag
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+        {
+            continue;
+        }
+        let filename = format!("{tag}.srs");
+        let Some(src_path) = find_bundled_rule_set(app, &filename) else {
+            continue;
+        };
+        let target_path = rs_dir.join(&filename);
+        let local_path = if src_path == target_path {
+            target_path
+        } else if std::fs::create_dir_all(&rs_dir).is_ok()
+            && std::fs::copy(&src_path, &target_path).is_ok()
+        {
+            target_path
+        } else {
+            src_path
+        };
+
+        *entry = serde_json::json!({
+            "tag": tag,
+            "type": "local",
+            "format": "binary",
+            "path": local_path.to_string_lossy().to_string(),
+        });
+        changed = true;
+    }
+
+    if changed {
+        serde_json::to_string_pretty(&val).unwrap_or_else(|_| config_json.to_string())
+    } else {
+        config_json.to_string()
+    }
+}
+
 #[tauri::command]
 async fn apply_chain_config(
     config_json: String,
@@ -520,12 +596,13 @@ async fn apply_chain_config(
     let config_path = get_app_config_path(&app)?;
     let port = mixed_port.unwrap_or(10808);
     let sys_proxy = enable_system_proxy.unwrap_or(true);
+    let resolved_config = rewrite_bundled_rule_sets(&app, &config_json);
 
     state
         .runtime
         .write()
         .await
-        .start(&binary, &config_path, &config_json, port, sys_proxy)
+        .start(&binary, &config_path, &resolved_config, port, sys_proxy)
         .await
 }
 
@@ -739,7 +816,7 @@ async fn test_proxy_port(port: u16, target_url: Option<String>) -> Result<ProxyT
         .as_deref()
         .map(str::trim)
         .filter(|s| s.starts_with("https://") || s.starts_with("http://"))
-        .unwrap_or("https://www.gstatic.com/generate_204")
+        .unwrap_or("https://cp.cloudflare.com/generate_204")
         .to_string();
     let proxy_url = format!("http://127.0.0.1:{port}");
     let proxy = reqwest::Proxy::all(&proxy_url)

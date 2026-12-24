@@ -9,7 +9,7 @@ export type ProtocolType =
   | 'socks'
   | 'http';
 
-export type TransportType = 'tcp' | 'ws' | 'grpc' | 'h2' | 'quic' | 'udp';
+export type TransportType = 'tcp' | 'ws' | 'grpc' | 'h2' | 'httpupgrade' | 'quic' | 'udp';
 
 export type EncryptionLayer =
   | 'reality'
@@ -47,6 +47,9 @@ export interface ProxyNode {
   wsPath?: string;
   wsHost?: string;
   grpcServiceName?: string;
+  obfsType?: string;
+  obfsPassword?: string;
+  serverPorts?: string[];
   allowInsecure?: boolean;
   muxEnabled: boolean;
   udpSupported: boolean;

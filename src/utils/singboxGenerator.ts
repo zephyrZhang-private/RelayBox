@@ -35,6 +35,7 @@ function buildNodeOutbound(
           enabled: true,
           server_name: node.sni || node.server,
           ...(node.allowInsecure ? { insecure: true } : {}),
+          ...(node.alpn && node.alpn.length > 0 ? { alpn: node.alpn } : {}),
           ...(node.encryption === 'reality' || node.fingerprint
             ? {
                 utls: {
@@ -62,6 +63,7 @@ function buildNodeOutbound(
           enabled: true,
           server_name: node.sni || node.server,
           ...(node.allowInsecure ? { insecure: true } : {}),
+          ...(node.alpn && node.alpn.length > 0 ? { alpn: node.alpn } : {}),
           ...(node.fingerprint
             ? {
                 utls: {
@@ -79,6 +81,16 @@ function buildNodeOutbound(
       break;
     case 'hysteria2':
       base.password = node.uuidOrKey;
+      if (node.serverPorts && node.serverPorts.length > 0) {
+        delete base.server_port;
+        base.server_ports = node.serverPorts;
+      }
+      if (node.obfsType) {
+        base.obfs = {
+          type: node.obfsType,
+          password: node.obfsPassword || '',
+        };
+      }
       base.tls = {
         enabled: true,
         server_name: node.sni || node.server,
@@ -113,6 +125,7 @@ function buildNodeOutbound(
           enabled: true,
           server_name: node.sni || node.server,
           ...(node.allowInsecure ? { insecure: true } : {}),
+          ...(node.alpn && node.alpn.length > 0 ? { alpn: node.alpn } : {}),
         };
       }
       break;
@@ -146,11 +159,31 @@ function buildNodeOutbound(
       service_name: node.grpcServiceName || '',
     };
   } else if (node.transport === 'ws') {
+    let wsPath = node.wsPath || '/';
+    let maxEarlyData = 0;
+    const qIdx = wsPath.indexOf('?');
+    if (qIdx !== -1) {
+      const basePart = wsPath.slice(0, qIdx) || '/';
+      const params = new URLSearchParams(wsPath.slice(qIdx + 1));
+      const edRaw = params.get('ed');
+      if (edRaw && /^\d+$/.test(edRaw)) {
+        maxEarlyData = Number(edRaw);
+        params.delete('ed');
+      }
+      const rest = params.toString();
+      wsPath = rest ? `${basePart}?${rest}` : basePart;
+    }
     base.transport = {
       type: 'ws',
-      path: node.wsPath || '/',
+      path: wsPath,
       ...(node.wsHost || node.sni
         ? { headers: { Host: node.wsHost || node.sni } }
+        : {}),
+      ...(maxEarlyData > 0
+        ? {
+            max_early_data: maxEarlyData,
+            early_data_header_name: 'Sec-WebSocket-Protocol',
+          }
         : {}),
     };
   } else if (node.transport === 'h2') {
@@ -158,6 +191,12 @@ function buildNodeOutbound(
       type: 'http',
       ...(node.wsPath ? { path: node.wsPath } : {}),
       ...(node.wsHost || node.sni ? { host: [node.wsHost || node.sni] } : {}),
+    };
+  } else if (node.transport === 'httpupgrade') {
+    base.transport = {
+      type: 'httpupgrade',
+      ...(node.wsPath ? { path: node.wsPath } : {}),
+      ...(node.wsHost || node.sni ? { host: node.wsHost || node.sni } : {}),
     };
   }
 
@@ -323,8 +362,8 @@ export function generateSingboxConfig(
         tag,
         type: 'remote',
         format: 'binary',
-        url: `https://raw.githubusercontent.com/SagerNet/${repo}/rule-set/${tag}.srs`,
-        download_detour: ruleSetDetour,
+        url: `https://cdn.jsdelivr.net/gh/SagerNet/${repo}@rule-set/${tag}.srs`,
+        download_detour: 'direct',
         update_interval: '7d',
       });
     }

@@ -134,6 +134,7 @@ function parsePersistedJson(raw: string): PersistedState | null {
 const TUN_OFF_MIGRATION_KEY = 'relaybox_tun_default_off_v1';
 const ROUTING_MODE_MIGRATION_KEY = 'relaybox_routing_bypass_cn_v1';
 const MUX_OFF_MIGRATION_KEY = 'relaybox_mux_default_off_v1';
+const PROBE_URL_MIGRATION_KEY = 'relaybox_probe_cloudflare_v1';
 
 function loadState(): PersistedState {
   try {
@@ -142,6 +143,7 @@ function loadState(): PersistedState {
       localStorage.setItem(TUN_OFF_MIGRATION_KEY, '1');
       localStorage.setItem(ROUTING_MODE_MIGRATION_KEY, '1');
       localStorage.setItem(MUX_OFF_MIGRATION_KEY, '1');
+      localStorage.setItem(PROBE_URL_MIGRATION_KEY, '1');
       return emptyState();
     }
     let state = parsePersistedJson(raw) ?? emptyState();
@@ -180,6 +182,21 @@ function loadState(): PersistedState {
           hops: c.hops.map((h) => (h.multiplex ? { ...h, multiplex: false } : h)),
         })),
       };
+    }
+    if (!localStorage.getItem(PROBE_URL_MIGRATION_KEY)) {
+      localStorage.setItem(PROBE_URL_MIGRATION_KEY, '1');
+      if (
+        !state.settings.probeUrl ||
+        state.settings.probeUrl.includes('gstatic.com/generate_204')
+      ) {
+        state = {
+          ...state,
+          settings: {
+            ...state.settings,
+            probeUrl: 'https://cp.cloudflare.com/generate_204',
+          },
+        };
+      }
     }
     return state;
   } catch {
