@@ -53,8 +53,25 @@ function normalizeServerPorts(raw?: string | string[]): string[] | undefined {
   const items = Array.isArray(raw) ? raw : String(raw).split(',');
   const cleaned = items
     .map((s) => s.trim().replace(/-/g, ':'))
-    .filter((s) => /^\d+(:\d+)?$/.test(s));
+    .filter((s) => /^\d+(:\d+)?$/.test(s))
+    .map((s) => (s.includes(':') ? s : `${s}:${s}`));
   return cleaned.length > 0 ? cleaned : undefined;
+}
+
+function normalizeCongestionControl(
+  raw?: string | null,
+): 'cubic' | 'bbr' | 'new_reno' | undefined {
+  if (!raw) return undefined;
+  const v = raw.trim().toLowerCase().replace(/-/g, '_');
+  if (v === 'bbr' || v === 'cubic' || v === 'new_reno') return v;
+  return undefined;
+}
+
+function normalizeUdpRelayMode(raw?: string | null): 'native' | 'quic' | undefined {
+  if (!raw) return undefined;
+  const v = raw.trim().toLowerCase();
+  if (v === 'native' || v === 'quic') return v;
+  return undefined;
 }
 
 function parseBoolParam(val: string | null | undefined): boolean {
@@ -226,6 +243,10 @@ function parseSingleUri(raw: string, subscriptionId?: string): ProxyNode | null 
         obfsPassword,
         serverPorts,
         allowInsecure: allowInsecure || undefined,
+        disableSni:
+          parseBoolParam(params.get('disable_sni')) ||
+          parseBoolParam(params.get('disable-sni')) ||
+          undefined,
         uuidOrKey: fullPassword,
         muxEnabled: false,
         udpSupported: true,
@@ -393,7 +414,11 @@ function parseSingleUri(raw: string, subscriptionId?: string): ProxyNode | null 
         port: Number(url.port) || 443,
         transport: 'quic',
         encryption: 'tls13',
-        sni: url.searchParams.get('sni') || url.searchParams.get('peer') || url.hostname,
+        sni:
+          url.searchParams.get('sni') ||
+          url.searchParams.get('peer') ||
+          url.searchParams.get('servername') ||
+          url.hostname,
         alpn: url.searchParams.get('alpn')
           ? url.searchParams.get('alpn')!.split(',').map((s) => s.trim()).filter(Boolean)
           : ['h3'],
@@ -402,6 +427,23 @@ function parseSingleUri(raw: string, subscriptionId?: string): ProxyNode | null 
           parseBoolParam(url.searchParams.get('allowInsecure')) ||
           parseBoolParam(url.searchParams.get('insecure')) ||
           parseBoolParam(url.searchParams.get('skip-cert-verify')) ||
+          undefined,
+        disableSni:
+          parseBoolParam(url.searchParams.get('disable_sni')) ||
+          parseBoolParam(url.searchParams.get('disable-sni')) ||
+          undefined,
+        congestionControl: normalizeCongestionControl(
+          url.searchParams.get('congestion_control') ||
+            url.searchParams.get('congestion-controller'),
+        ),
+        udpRelayMode: normalizeUdpRelayMode(
+          url.searchParams.get('udp_relay_mode') ||
+            url.searchParams.get('udp-relay-mode'),
+        ),
+        zeroRttHandshake:
+          parseBoolParam(url.searchParams.get('zero_rtt_handshake')) ||
+          parseBoolParam(url.searchParams.get('reduce_rtt')) ||
+          parseBoolParam(url.searchParams.get('reduce-rtt')) ||
           undefined,
         uuidOrKey: safeDecodeUriComponent(url.username),
         password: safeDecodeUriComponent(url.password),
@@ -813,6 +855,29 @@ function parseClashYamlProxies(yaml: string, subscriptionId?: string): ProxyNode
             ? normalizeServerPorts(current.ports)
             : undefined,
         allowInsecure: skipVerify || undefined,
+        disableSni:
+          parseBoolParam(current['disable-sni']) ||
+          parseBoolParam(current.disable_sni) ||
+          undefined,
+        congestionControl:
+          mappedType === 'tuic'
+            ? normalizeCongestionControl(
+                current['congestion-controller'] || current.congestion_control,
+              )
+            : undefined,
+        udpRelayMode:
+          mappedType === 'tuic'
+            ? normalizeUdpRelayMode(
+                current['udp-relay-mode'] || current.udp_relay_mode,
+              )
+            : undefined,
+        zeroRttHandshake:
+          mappedType === 'tuic'
+            ? parseBoolParam(current['reduce-rtt']) ||
+              parseBoolParam(current['zero-rtt-handshake']) ||
+              parseBoolParam(current.zero_rtt_handshake) ||
+              undefined
+            : undefined,
         muxEnabled: false,
         udpSupported: current.udp !== 'false',
         latencyMs: null,
@@ -1086,6 +1151,21 @@ export function parseSubscriptionPayload(
               ? normalizeServerPorts(ob.server_ports.map(String))
               : undefined,
           allowInsecure: Boolean(tls.insecure) || undefined,
+          disableSni: Boolean(tls.disable_sni) || undefined,
+          congestionControl:
+            type === 'tuic'
+              ? normalizeCongestionControl(
+                  ob.congestion_control ? String(ob.congestion_control) : undefined,
+                )
+              : undefined,
+          udpRelayMode:
+            type === 'tuic'
+              ? normalizeUdpRelayMode(
+                  ob.udp_relay_mode ? String(ob.udp_relay_mode) : undefined,
+                )
+              : undefined,
+          zeroRttHandshake:
+            type === 'tuic' && ob.zero_rtt_handshake ? true : undefined,
           uuidOrKey: String(ob.uuid || ob.password || ob.private_key || ''),
           password: type === 'tuic' && ob.password ? String(ob.password) : undefined,
           method: ob.method ? String(ob.method) : undefined,

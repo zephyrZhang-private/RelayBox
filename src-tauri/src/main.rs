@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+use std::collections::{HashSet, VecDeque};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -899,6 +900,120 @@ fn pick_free_local_port() -> Result<u16, String> {
     Ok(port)
 }
 
+fn strip_ansi_codes(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut chars = input.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\x1b' && chars.peek() == Some(&'[') {
+            let _ = chars.next();
+            for c in chars.by_ref() {
+                if c.is_ascii_alphabetic() {
+                    break;
+                }
+            }
+            continue;
+        }
+        out.push(ch);
+    }
+    out
+}
+
+fn is_diagnostic_line(line: &str) -> bool {
+    let lower = line.to_ascii_lowercase();
+    lower.contains("error")
+        || lower.contains("warn")
+        || lower.contains("fatal")
+        || lower.contains("fail")
+        || lower.contains("timeout")
+        || lower.contains("timed out")
+        || lower.contains("deadline")
+        || lower.contains("x509")
+        || lower.contains("certificate")
+        || lower.contains("crypto")
+        || lower.contains("handshake")
+        || lower.contains("alert")
+        || lower.contains("refused")
+        || lower.contains("reset")
+        || lower.contains("eof")
+        || lower.contains("unreachable")
+        || lower.contains("no such host")
+        || lower.contains("lookup")
+        || lower.contains("permission")
+        || lower.contains("denied")
+        || lower.contains("invalid")
+        || lower.contains("unsupported")
+        || lower.contains("mismatch")
+        || lower.contains("unauthorized")
+        || lower.contains("rejected")
+        || lower.contains("closed")
+        || lower.contains("bad ")
+        || lower.contains("no recent network activity")
+        || lower.contains("application error")
+}
+
+fn extract_tag_error(lines: &VecDeque<String>, tag: &str) -> Option<String> {
+    let needle = format!("[{tag}]");
+    let mut fallback: Option<String> = None;
+    for line in lines.iter().rev() {
+        if !line.contains(&needle) {
+            continue;
+        }
+        let lower = line.to_ascii_lowercase();
+        if (lower.contains("outbound connection to ")
+            || lower.contains("outbound packet connection to "))
+            && !lower.contains("error")
+            && !lower.contains("fail")
+        {
+            continue;
+        }
+        let cleaned = line
+            .split_once(&needle)
+            .map(|(_, rest)| rest.trim().trim_start_matches(':').trim().to_string())
+            .unwrap_or_else(|| line.clone());
+        if cleaned.is_empty() {
+            continue;
+        }
+        if is_diagnostic_line(line) {
+            return Some(cleaned);
+        }
+        if fallback.is_none() {
+            fallback = Some(cleaned);
+        }
+    }
+    fallback
+}
+
+fn summarize_probe_stderr(lines: &VecDeque<String>) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for line in lines.iter() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || !is_diagnostic_line(trimmed) {
+            continue;
+        }
+        if seen.insert(trimmed.to_string()) {
+            out.push(trimmed.to_string());
+        }
+    }
+    if out.len() > 24 {
+        let start = out.len() - 24;
+        out = out.split_off(start);
+    }
+    if out.is_empty() {
+        for line in lines.iter().rev().take(12).collect::<Vec<_>>().into_iter().rev() {
+            let trimmed = line.trim();
+            if !trimmed.is_empty() && seen.insert(trimmed.to_string()) {
+                out.push(trimmed.to_string());
+            }
+        }
+    }
+    out
+}
+
+fn join_stderr_lines(lines: &VecDeque<String>) -> String {
+    lines.iter().map(String::as_str).collect::<Vec<_>>().join("\n")
+}
+
 #[derive(Deserialize)]
 struct ProbeTarget {
     node_id: String,
@@ -913,6 +1028,12 @@ struct NodeDelayResult {
     error: Option<String>,
 }
 
+#[derive(Serialize)]
+struct ProbeBatchResponse {
+    results: Vec<NodeDelayResult>,
+    core_stderr: Vec<String>,
+}
+
 /// 通过独立的临时 sing-box 实例按各节点真实协议（含 Hysteria2 / TUIC / WireGuard 等 UDP 协议）探测延迟，
 /// 不会影响当前正在运行的代理连接。
 #[tauri::command]
@@ -923,9 +1044,12 @@ async fn probe_nodes_delay(
     timeout_ms: Option<u64>,
     concurrency: Option<usize>,
     app: AppHandle,
-) -> Result<Vec<NodeDelayResult>, String> {
+) -> Result<ProbeBatchResponse, String> {
     if targets.is_empty() {
-        return Ok(Vec::new());
+        return Ok(ProbeBatchResponse {
+            results: Vec::new(),
+            core_stderr: Vec::new(),
+        });
     }
 
     let binary = find_singbox_binary(&app)
@@ -976,19 +1100,21 @@ async fn probe_nodes_delay(
         }
     };
 
-    let stderr_buf = Arc::new(RwLock::new(String::new()));
-    let stderr_writer = stderr_buf.clone();
+    let stderr_lines = Arc::new(RwLock::new(VecDeque::<String>::with_capacity(240)));
+    let stderr_writer = stderr_lines.clone();
     if let Some(stderr) = child.stderr.take() {
         tokio::spawn(async move {
             let mut reader = BufReader::new(stderr).lines();
             while let Ok(Some(line)) = reader.next_line().await {
-                let mut guard = stderr_writer.write().await;
-                if guard.len() < 4000 {
-                    if !guard.is_empty() {
-                        guard.push('\n');
-                    }
-                    guard.push_str(&line);
+                let clean = strip_ansi_codes(&line);
+                if clean.trim().is_empty() {
+                    continue;
                 }
+                let mut guard = stderr_writer.write().await;
+                if guard.len() >= 240 {
+                    guard.pop_front();
+                }
+                guard.push_back(clean);
             }
         });
     }
@@ -1002,7 +1128,7 @@ async fn probe_nodes_delay(
         .unwrap_or("https://cp.cloudflare.com/generate_204")
         .to_string();
 
-    let result: Result<Vec<NodeDelayResult>, String> = async {
+    let result: Result<ProbeBatchResponse, String> = async {
         // Never route local Clash API calls through the OS system proxy
         let api_client = reqwest::Client::builder()
             .no_proxy()
@@ -1015,7 +1141,7 @@ async fn probe_nodes_delay(
         for _ in 0..35 {
             if let Ok(Some(status)) = child.try_wait() {
                 tokio::time::sleep(Duration::from_millis(80)).await;
-                let detail = stderr_buf.read().await.trim().to_string();
+                let detail = join_stderr_lines(&*stderr_lines.read().await).trim().to_string();
                 if detail.is_empty() {
                     return Err(format!("临时探测内核异常退出（状态码 {status}）"));
                 }
@@ -1035,7 +1161,7 @@ async fn probe_nodes_delay(
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
         if !ready {
-            let detail = stderr_buf.read().await.trim().to_string();
+            let detail = join_stderr_lines(&*stderr_lines.read().await).trim().to_string();
             return Err(if detail.is_empty() {
                 "临时探测内核启动超时".into()
             } else {
@@ -1050,6 +1176,8 @@ async fn probe_nodes_delay(
         for target in targets {
             let client = api_client.clone();
             let permit_sem = sem.clone();
+            let err_buf = stderr_lines.clone();
+            let raw_tag = target.tag.clone();
             let tag_encoded = percent_encode(&target.tag);
             let endpoint = format!(
                 "http://127.0.0.1:{api_port}/proxies/{tag_encoded}/delay?timeout={timeout_val}&url={url_encoded}"
@@ -1093,7 +1221,7 @@ async fn probe_nodes_delay(
                     }
                     Ok(resp) => {
                         let status = resp.status();
-                        let msg = resp
+                        let mut msg = resp
                             .json::<serde_json::Value>()
                             .await
                             .ok()
@@ -1103,6 +1231,13 @@ async fn probe_nodes_delay(
                                     .map(|s| s.to_string())
                             })
                             .unwrap_or_else(|| format!("HTTP {status}"));
+                        if msg.contains("An error occurred in the delay test") {
+                            tokio::time::sleep(Duration::from_millis(50)).await;
+                            let lines = err_buf.read().await;
+                            if let Some(real_err) = extract_tag_error(&lines, &raw_tag) {
+                                msg = real_err;
+                            }
+                        }
                         NodeDelayResult {
                             node_id,
                             ok: false,
@@ -1126,7 +1261,15 @@ async fn probe_nodes_delay(
                 results.push(item);
             }
         }
-        Ok(results)
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        let core_stderr = {
+            let lines = stderr_lines.read().await;
+            summarize_probe_stderr(&lines)
+        };
+        Ok(ProbeBatchResponse {
+            results,
+            core_stderr,
+        })
     }
     .await;
 

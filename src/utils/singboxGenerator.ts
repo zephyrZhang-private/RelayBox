@@ -115,6 +115,7 @@ function buildNodeOutbound(
       base.tls = {
         enabled: true,
         server_name: node.sni || node.server,
+        ...(node.disableSni ? { disable_sni: true } : {}),
         ...(node.allowInsecure ? { insecure: true } : {}),
         alpn: node.alpn && node.alpn.length > 0 ? node.alpn : ['h3'],
       };
@@ -122,10 +123,17 @@ function buildNodeOutbound(
     case 'tuic':
       base.uuid = node.uuidOrKey;
       base.password = node.password || '';
-      base.congestion_control = 'bbr';
+      base.congestion_control = node.congestionControl || 'bbr';
+      if (node.udpRelayMode) {
+        base.udp_relay_mode = node.udpRelayMode;
+      }
+      if (node.zeroRttHandshake) {
+        base.zero_rtt_handshake = true;
+      }
       base.tls = {
         enabled: true,
         server_name: node.sni || node.server,
+        ...(node.disableSni ? { disable_sni: true } : {}),
         ...(node.allowInsecure ? { insecure: true } : {}),
         alpn: node.alpn && node.alpn.length > 0 ? node.alpn : ['h3'],
       };
@@ -771,7 +779,8 @@ export function generateProbeSingboxConfig(
 
   const config = {
     log: {
-      level: 'error',
+      level: 'debug',
+      timestamp: false,
     },
     dns: {
       servers: [

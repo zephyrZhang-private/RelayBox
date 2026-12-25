@@ -700,6 +700,7 @@ export default function App() {
       concurrency: number,
     ): Promise<{
       results: Map<string, DelayProbeOutcome>;
+      coreStderr: string[];
       usedFallback: boolean;
       fallbackSkippedUdp: number;
       fatalError?: string;
@@ -707,7 +708,7 @@ export default function App() {
       const results = new Map<string, DelayProbeOutcome>();
       const invoke = getTauriInvoke();
       if (!invoke || targetNodes.length === 0) {
-        return { results, usedFallback: false, fallbackSkippedUdp: 0 };
+        return { results, coreStderr: [], usedFallback: false, fallbackSkippedUdp: 0 };
       }
 
       const probeCfg = generateProbeSingboxConfig(targetNodes, {
@@ -723,25 +724,31 @@ export default function App() {
       });
 
       if (probeCfg.targets.length === 0) {
-        return { results, usedFallback: false, fallbackSkippedUdp: 0 };
+        return { results, coreStderr: [], usedFallback: false, fallbackSkippedUdp: 0 };
       }
 
       try {
-        const res = await invoke<DelayProbeOutcome[]>('probe_nodes_delay', {
+        const rawRes = await invoke<
+          | DelayProbeOutcome[]
+          | { results: DelayProbeOutcome[]; core_stderr?: string[] }
+        >('probe_nodes_delay', {
           configJson: probeCfg.configJson,
           targets: probeCfg.targets.map((t) => ({ node_id: t.nodeId, tag: t.tag })),
           probeUrl: settings.probeUrl,
           timeoutMs,
           concurrency,
         });
-        res.forEach((item) => {
+        const items = Array.isArray(rawRes) ? rawRes : rawRes.results || [];
+        const coreStderr = Array.isArray(rawRes) ? [] : rawRes.core_stderr || [];
+        items.forEach((item) => {
           results.set(item.node_id, item);
         });
-        return { results, usedFallback: false, fallbackSkippedUdp: 0 };
+        return { results, coreStderr, usedFallback: false, fallbackSkippedUdp: 0 };
       } catch (err) {
         if (!isUnknownTauriCommand(err)) {
           return {
             results,
+            coreStderr: [],
             usedFallback: false,
             fallbackSkippedUdp: 0,
             fatalError: err instanceof Error ? err.message : String(err),
@@ -780,7 +787,7 @@ export default function App() {
         await Promise.all(
           Array.from({ length: Math.min(concurrency, tcpTargets.length) }, () => worker()),
         );
-        return { results, usedFallback: true, fallbackSkippedUdp };
+        return { results, coreStderr: [], usedFallback: true, fallbackSkippedUdp };
       }
     },
     [settings.probeUrl, settings.tunEnabled],
@@ -807,7 +814,7 @@ export default function App() {
         prev.map((n) => (n.id === nodeId ? { ...n, status: 'probing' as const } : n)),
       );
 
-      const { results, usedFallback, fallbackSkippedUdp, fatalError } =
+      const { results, coreStderr, usedFallback, fallbackSkippedUdp, fatalError } =
         await runProtocolDelayProbe([target], 8000, 1);
 
       if (fatalError) {
@@ -886,11 +893,15 @@ export default function App() {
               : n,
           ),
         );
+        const detailParts = [`${target.server}:${target.port} · ${msg}`];
+        if (coreStderr.length > 0) {
+          detailParts.push('', '内核诊断日志（sing-box）：', ...coreStderr.slice(-10));
+        }
         pushLog(
           'warn',
           'chain::probe',
           `节点「${target.name}」延迟测试不可达`,
-          `${target.server}:${target.port} · ${msg}`,
+          detailParts.join('\n'),
         );
         notify(`${target.name} 不可达：${msg.slice(0, 50)}`);
       }
@@ -1043,7 +1054,7 @@ export default function App() {
 
     const concurrency = Math.max(1, Math.min(8, settings.probeConcurrency || 4));
     try {
-      const { results, usedFallback, fallbackSkippedUdp, fatalError } =
+      const { results, coreStderr, usedFallback, fallbackSkippedUdp, fatalError } =
         await runProtocolDelayProbe(snapshot, 8000, concurrency);
 
       if (fatalError) {
@@ -1109,14 +1120,23 @@ export default function App() {
       const fallbackNote = usedFallback
         ? `（旧版桌面端回退 TCP${fallbackSkippedUdp > 0 ? `，跳过 ${fallbackSkippedUdp} 个 UDP 节点` : ''}）`
         : '';
-      const firstErr = failureDetails[0] || '';
+      const sampleText = [...failureDetails.slice(0, 6), ...coreStderr].join('\n');
       let mainReasonHint = '';
-      if (failCount > 0 && firstErr) {
-        if (/x509|certificate/i.test(firstErr)) mainReasonHint = '证书校验未通过';
-        else if (/deadline|timeout|timed out/i.test(firstErr)) mainReasonHint = '探测超时';
-        else if (/no such host|lookup/i.test(firstErr)) mainReasonHint = '域名解析失败';
-        else if (/refused/i.test(firstErr)) mainReasonHint = '端口拒绝连接';
-        else if (/eof|reset/i.test(firstErr)) mainReasonHint = '握手被断开';
+      if (failCount > 0 && sampleText) {
+        if (/x509|certificate/i.test(sampleText)) mainReasonHint = '证书校验未通过';
+        else if (/crypto_error|tls.*alert|handshake/i.test(sampleText))
+          mainReasonHint = 'TLS/QUIC 握手失败';
+        else if (/no recent network activity|deadline|timeout|timed out/i.test(sampleText))
+          mainReasonHint = '探测超时或 UDP 不通';
+        else if (/no such host|lookup/i.test(sampleText)) mainReasonHint = '域名解析失败';
+        else if (/refused/i.test(sampleText)) mainReasonHint = '端口拒绝连接';
+        else if (/unreachable|permission denied|network is down/i.test(sampleText))
+          mainReasonHint = '网络不可达或被拦截';
+        else if (/auth|unauthorized|password|uuid/i.test(sampleText))
+          mainReasonHint = '鉴权失败';
+        else if (/eof|reset|broken pipe/i.test(sampleText)) mainReasonHint = '握手被断开';
+        else if (/unsupported|invalid|mismatch/i.test(sampleText))
+          mainReasonHint = '协议参数不匹配';
       }
       const detailLines = [
         `探测地址：${settings.probeUrl} · 超时 8000ms · 并发 ${concurrency}`,
@@ -1124,6 +1144,9 @@ export default function App() {
       ];
       if (failCount > failureDetails.length) {
         detailLines.push(`… 其余 ${failCount - failureDetails.length} 个失败节点可在节点列表悬停查看`);
+      }
+      if (failCount > 0 && coreStderr.length > 0) {
+        detailLines.push('', '内核诊断日志（sing-box）：', ...coreStderr);
       }
       pushLog(
         failCount > 0 && okCount <= 2 ? 'warn' : 'info',
@@ -1173,7 +1196,7 @@ export default function App() {
 
       const concurrency = Math.max(1, Math.min(6, poolSnapshot.probeConcurrency || 3));
       try {
-        const { results, usedFallback, fallbackSkippedUdp, fatalError } =
+        const { results, coreStderr, usedFallback, fallbackSkippedUdp, fatalError } =
           await runProtocolDelayProbe(allSelected, 7000, concurrency);
 
         if (fatalError) {
@@ -1249,11 +1272,15 @@ export default function App() {
             usedFallback && fallbackSkippedUdp > 0
               ? `（旧版桌面端暂保留 ${fallbackSkippedUdp} 个 UDP 节点）`
               : '';
+          const poolDetailLines = [...failureDetails];
+          if (failCount > 0 && coreStderr.length > 0) {
+            poolDetailLines.push('', '内核诊断日志（sing-box）：', ...coreStderr);
+          }
           pushLog(
             'info',
             'pool::screen',
             `跳板池延迟筛选完成：${okCount} 个可用，${failCount} 个不可用${fallbackNote}`,
-            failureDetails.length > 0 ? failureDetails.join('\n') : undefined,
+            poolDetailLines.length > 0 ? poolDetailLines.join('\n') : undefined,
           );
           notify(`跳板池延迟筛选完成：${okCount} 个可用，${failCount} 个不可用${fallbackNote}`);
         }

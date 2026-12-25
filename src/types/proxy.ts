@@ -51,6 +51,10 @@ export interface ProxyNode {
   obfsPassword?: string;
   serverPorts?: string[];
   allowInsecure?: boolean;
+  disableSni?: boolean;
+  congestionControl?: 'cubic' | 'bbr' | 'new_reno';
+  udpRelayMode?: 'native' | 'quic';
+  zeroRttHandshake?: boolean;
   muxEnabled: boolean;
   udpSupported: boolean;
   latencyMs: number | null; // null means unreachable / timeout / unprobed
