@@ -104,7 +104,14 @@ export function RelayPoolPage({
       return <span className="text-[11px] text-blue-600 dark:text-blue-400">测试中</span>;
     }
     if (node.simulatedFault || node.status === 'offline') {
-      return <span className="text-[11px] text-red-500">不可用</span>;
+      return (
+        <span
+          title={!node.simulatedFault && node.lastError ? `失败原因：${node.lastError}` : undefined}
+          className="text-[11px] text-red-500 underline decoration-dotted underline-offset-2"
+        >
+          不可用
+        </span>
+      );
     }
     if (node.status === 'degraded') {
       return (

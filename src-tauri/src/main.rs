@@ -993,8 +993,8 @@ async fn probe_nodes_delay(
         });
     }
 
-    let timeout_val = timeout_ms.unwrap_or(5000).clamp(1500, 15000);
-    let max_conc = concurrency.unwrap_or(6).clamp(1, 16);
+    let timeout_val = timeout_ms.unwrap_or(8000).clamp(1500, 20000);
+    let max_conc = concurrency.unwrap_or(4).clamp(1, 16);
     let test_url = probe_url
         .as_deref()
         .map(str::trim)

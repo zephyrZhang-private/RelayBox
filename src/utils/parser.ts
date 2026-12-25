@@ -90,9 +90,13 @@ function parseSingleUri(raw: string, subscriptionId?: string): ProxyNode | null 
       const flow = params.get('flow') || undefined;
       const alpnParam = params.get('alpn');
       const wsHost = params.get('host') || undefined;
-      const sniParam = params.get('sni') || params.get('peer') || undefined;
+      const sniParam =
+        params.get('sni') || params.get('peer') || params.get('servername') || undefined;
       const allowInsecure =
-        parseBoolParam(params.get('allowInsecure')) || parseBoolParam(params.get('insecure'));
+        parseBoolParam(params.get('allowInsecure')) ||
+        parseBoolParam(params.get('allow_insecure')) ||
+        parseBoolParam(params.get('insecure')) ||
+        parseBoolParam(params.get('skip-cert-verify'));
       const { region, code } = guessRegion(name);
 
       return {
@@ -141,9 +145,13 @@ function parseSingleUri(raw: string, subscriptionId?: string): ProxyNode | null 
       const params = url.searchParams;
       const alpnParam = params.get('alpn');
       const wsHost = params.get('host') || undefined;
-      const sniParam = params.get('sni') || params.get('peer') || undefined;
+      const sniParam =
+        params.get('sni') || params.get('peer') || params.get('servername') || undefined;
       const allowInsecure =
-        parseBoolParam(params.get('allowInsecure')) || parseBoolParam(params.get('insecure'));
+        parseBoolParam(params.get('allowInsecure')) ||
+        parseBoolParam(params.get('allow_insecure')) ||
+        parseBoolParam(params.get('insecure')) ||
+        parseBoolParam(params.get('skip-cert-verify'));
       return {
         id: `node-${crypto.randomUUID().slice(0, 8)}`,
         tag: makeTag('trojan', url.hostname, Number(url.port) || 443),
@@ -184,8 +192,11 @@ function parseSingleUri(raw: string, subscriptionId?: string): ProxyNode | null 
       const name = safeDecodeUriComponent(url.hash.slice(1) || `Hysteria2 ${url.hostname}`);
       const { region, code } = guessRegion(name);
       const params = url.searchParams;
-      const insecureParam = (params.get('insecure') || params.get('allowInsecure') || '').toLowerCase();
-      const allowInsecure = insecureParam === '1' || insecureParam === 'true';
+      const allowInsecure =
+        parseBoolParam(params.get('insecure')) ||
+        parseBoolParam(params.get('allowInsecure')) ||
+        parseBoolParam(params.get('allow_insecure')) ||
+        parseBoolParam(params.get('skip-cert-verify'));
       const userPart = safeDecodeUriComponent(url.username);
       const passPart = url.password ? safeDecodeUriComponent(url.password) : '';
       const fullPassword = passPart ? `${userPart}:${passPart}` : userPart;
@@ -203,7 +214,11 @@ function parseSingleUri(raw: string, subscriptionId?: string): ProxyNode | null 
         port: Number(url.port) || 443,
         transport: 'quic',
         encryption: 'tls13',
-        sni: params.get('sni') || params.get('peer') || url.hostname,
+        sni:
+          params.get('sni') ||
+          params.get('peer') ||
+          params.get('servername') ||
+          url.hostname,
         alpn: params.get('alpn')
           ? params.get('alpn')!.split(',').map((s) => s.trim()).filter(Boolean)
           : ['h3'],
@@ -343,8 +358,9 @@ function parseSingleUri(raw: string, subscriptionId?: string): ProxyNode | null 
         wsHost: obj.host ? String(obj.host) : undefined,
         grpcServiceName: transport === 'grpc' && obj.path ? String(obj.path) : undefined,
         allowInsecure:
-          String(obj.allowInsecure || obj.insecure || '') === '1' ||
-          obj.allowInsecure === true ||
+          parseBoolParam(String(obj.allowInsecure ?? '')) ||
+          parseBoolParam(String(obj.allow_insecure ?? '')) ||
+          parseBoolParam(String(obj.insecure ?? '')) ||
           undefined,
         uuidOrKey: String(obj.id || ''),
         muxEnabled: false,
@@ -383,7 +399,9 @@ function parseSingleUri(raw: string, subscriptionId?: string): ProxyNode | null 
           : ['h3'],
         allowInsecure:
           parseBoolParam(url.searchParams.get('allow_insecure')) ||
+          parseBoolParam(url.searchParams.get('allowInsecure')) ||
           parseBoolParam(url.searchParams.get('insecure')) ||
+          parseBoolParam(url.searchParams.get('skip-cert-verify')) ||
           undefined,
         uuidOrKey: safeDecodeUriComponent(url.username),
         password: safeDecodeUriComponent(url.password),
@@ -756,7 +774,9 @@ function parseClashYamlProxies(yaml: string, subscriptionId?: string): ProxyNode
           : undefined;
       const skipVerify =
         parseBoolParam(current['skip-cert-verify']) ||
-        parseBoolParam(current.insecure);
+        parseBoolParam(current.insecure) ||
+        parseBoolParam(current['allow-insecure']) ||
+        parseBoolParam(current.allow_insecure);
 
       nodes.push({
         id: `node-${crypto.randomUUID().slice(0, 8)}`,
@@ -831,21 +851,23 @@ function parseClashYamlProxies(yaml: string, subscriptionId?: string): ProxyNode
 
     if (!inProxies) continue;
 
+    const noComment = stripYamlInlineComment(trimmed);
+
     // Inline flow-style YAML entry: - { name: ..., type: ..., obfs: { type: ..., password: ... } }
-    if (trimmed.startsWith('- {') && trimmed.endsWith('}')) {
+    if (noComment.startsWith('- {') && noComment.endsWith('}')) {
       flush();
       const obj: Record<string, string> = {};
-      flattenYamlFlowObject(trimmed.slice(2), obj);
+      flattenYamlFlowObject(noComment.slice(2), obj);
       current = obj;
       flush();
       continue;
     }
 
-    if (trimmed.startsWith('- ')) {
-      const rest = trimmed.slice(2).trim();
+    if (noComment.startsWith('- ') || noComment === '-') {
+      const rest = noComment === '-' ? '' : noComment.slice(2).trim();
       const colonIdx = rest.indexOf(':');
       // List item belonging to a nested YAML key like `alpn:\n - h3` or `host:\n - a.com`
-      if (current && colonIdx === -1 && scopeStack.length > 0 && indent >= itemIndent) {
+      if (current && colonIdx === -1 && rest && scopeStack.length > 0 && indent >= itemIndent) {
         const listKey = scopeStack.map((s) => s.key).join('.');
         const prev = current[listKey] ? parseYamlListValue(current[listKey]) || [] : [];
         prev.push(unquoteYaml(rest));
@@ -858,7 +880,7 @@ function parseClashYamlProxies(yaml: string, subscriptionId?: string): ProxyNode
       scopeStack = [];
       if (colonIdx > 0) {
         const k = rest.slice(0, colonIdx).trim();
-        const v = rest.slice(colonIdx + 1).trim();
+        const v = stripYamlInlineComment(rest.slice(colonIdx + 1));
         if (v.startsWith('{') && v.endsWith('}')) {
           flattenYamlFlowObject(v, current, k);
         } else if (v === '') {
@@ -874,10 +896,10 @@ function parseClashYamlProxies(yaml: string, subscriptionId?: string): ProxyNode
       while (scopeStack.length > 0 && indent <= scopeStack[scopeStack.length - 1].indent) {
         scopeStack.pop();
       }
-      const idx = trimmed.indexOf(':');
+      const idx = noComment.indexOf(':');
       if (idx > 0) {
-        const k = trimmed.slice(0, idx).trim();
-        const v = trimmed.slice(idx + 1).trim();
+        const k = noComment.slice(0, idx).trim();
+        const v = stripYamlInlineComment(noComment.slice(idx + 1));
         const prefix = scopeStack.map((s) => s.key).join('.');
         const fullKey = prefix ? `${prefix}.${k}` : k;
         if (v.startsWith('{') && v.endsWith('}')) {

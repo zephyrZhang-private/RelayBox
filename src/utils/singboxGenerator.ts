@@ -750,7 +750,7 @@ export function generateProbeSingboxConfig(nodes: ProxyNode[]): ProbeConfigResul
       return;
     }
     const tag = `p${targets.length}`;
-    outbounds.push(buildNodeOutbound(node, undefined, false, false, tag, 5000));
+    outbounds.push(buildNodeOutbound(node, undefined, false, false, tag, 8000));
     targets.push({ nodeId: node.id, tag });
   });
 
@@ -765,7 +765,6 @@ export function generateProbeSingboxConfig(nodes: ProxyNode[]): ProbeConfigResul
         {
           tag: 'dns-local',
           address: 'local',
-          detour: 'direct',
         },
       ],
       final: 'dns-local',

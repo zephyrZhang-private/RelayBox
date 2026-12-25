@@ -64,6 +64,8 @@ export interface ProxyNode {
   consecutiveFailures: number;
   /** Manually injected fault flag for live failover simulation */
   simulatedFault?: boolean;
+  /** Last real probe failure reason (cleared on success) */
+  lastError?: string;
   /** True for built-in placeholder nodes that cannot be connected to */
   isDemo?: boolean;
 }

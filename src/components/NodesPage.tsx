@@ -826,13 +826,26 @@ export function NodesPage({
                                   : 'text-red-600 dark:text-red-400'
                         }`}
                       >
-                        {node.status === 'probing'
-                          ? '测试中...'
-                          : unprobed
-                            ? '待实测'
-                            : node.simulatedFault
-                              ? '已标记故障'
-                              : formatLatency(node.latencyMs)}
+                        <span className="inline-flex items-center justify-end gap-1.5">
+                          <span>
+                            {node.status === 'probing'
+                              ? '测试中...'
+                              : unprobed
+                                ? '待实测'
+                                : node.simulatedFault
+                                  ? '已标记故障'
+                                  : formatLatency(node.latencyMs)}
+                          </span>
+                          {node.status === 'offline' &&
+                            !node.simulatedFault &&
+                            node.lastError && (
+                              <HelpTip
+                                variant="warn"
+                                align="right"
+                                text={`失败原因：${node.lastError}`}
+                              />
+                            )}
+                        </span>
                       </td>
                       <td className="py-2.5 text-right whitespace-nowrap">
                         <div className="inline-flex items-center gap-1">

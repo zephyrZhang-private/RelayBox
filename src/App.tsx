@@ -806,13 +806,17 @@ export default function App() {
       );
 
       const { results, usedFallback, fallbackSkippedUdp, fatalError } =
-        await runProtocolDelayProbe([target], 5000, 1);
+        await runProtocolDelayProbe([target], 8000, 1);
 
       if (fatalError) {
         setNodes((prev) =>
           prev.map((n) =>
             n.id === nodeId
-              ? { ...n, status: n.simulatedFault ? ('offline' as const) : ('online' as const) }
+              ? {
+                  ...n,
+                  status: n.simulatedFault ? ('offline' as const) : ('online' as const),
+                  lastError: fatalError,
+                }
               : n,
           ),
         );
@@ -850,6 +854,7 @@ export default function App() {
                   lossPercent: 0,
                   consecutiveFailures: 0,
                   simulatedFault: false,
+                  lastError: undefined,
                   lastCheckedAt: nowTimeStr(),
                 }
               : n,
@@ -873,6 +878,7 @@ export default function App() {
                   status: 'offline' as const,
                   lossPercent: 100,
                   consecutiveFailures: (n.consecutiveFailures || 0) + 1,
+                  lastError: msg,
                   lastCheckedAt: nowTimeStr(),
                 }
               : n,
@@ -1033,10 +1039,10 @@ export default function App() {
     setProbingAll(true);
     setNodes((prev) => prev.map((n) => ({ ...n, status: 'probing' as const })));
 
-    const concurrency = Math.max(1, Math.min(12, settings.probeConcurrency || 6));
+    const concurrency = Math.max(1, Math.min(8, settings.probeConcurrency || 4));
     try {
       const { results, usedFallback, fallbackSkippedUdp, fatalError } =
-        await runProtocolDelayProbe(snapshot, 5000, concurrency);
+        await runProtocolDelayProbe(snapshot, 8000, concurrency);
 
       if (fatalError) {
         setNodes((prev) =>
@@ -1054,6 +1060,7 @@ export default function App() {
       let okCount = 0;
       let failCount = 0;
       const latestResults = new Map<string, Partial<ProxyNode>>();
+      const failureDetails: string[] = [];
       const checkedAt = nowTimeStr();
 
       snapshot.forEach((node) => {
@@ -1073,15 +1080,21 @@ export default function App() {
             lossPercent: 0,
             consecutiveFailures: 0,
             simulatedFault: false,
+            lastError: undefined,
             lastCheckedAt: checkedAt,
           });
         } else {
           failCount += 1;
+          const errText = item.error || '连接超时或不可达';
+          if (failureDetails.length < 15) {
+            failureDetails.push(`${node.name} [${node.protocol}]：${errText}`);
+          }
           latestResults.set(node.id, {
             latencyMs: null,
             status: 'offline',
             lossPercent: 100,
             consecutiveFailures: (node.consecutiveFailures || 0) + 1,
+            lastError: errText,
             lastCheckedAt: checkedAt,
           });
         }
@@ -1094,16 +1107,31 @@ export default function App() {
       const fallbackNote = usedFallback
         ? `（旧版桌面端回退 TCP${fallbackSkippedUdp > 0 ? `，跳过 ${fallbackSkippedUdp} 个 UDP 节点` : ''}）`
         : '';
+      const detailLines = [
+        `探测地址：${settings.probeUrl} · 超时 8000ms · 并发 ${concurrency}`,
+        ...failureDetails,
+      ];
+      if (failCount > failureDetails.length) {
+        detailLines.push(`… 其余 ${failCount - failureDetails.length} 个失败节点可在节点列表悬停查看`);
+      }
       pushLog(
-        'info',
+        failCount > 0 && okCount <= 1 ? 'warn' : 'info',
         'chain::probe',
         `批量延迟测试完成：${okCount} 个可用，${failCount} 个不可用${fallbackNote}`,
+        detailLines.join('\n'),
       );
       notify(`延迟测试完成：${okCount} 个可用，${failCount} 个不可用${fallbackNote}`);
     } finally {
       setProbingAll(false);
     }
-  }, [notify, pushLog, settings.probeConcurrency, runProtocolDelayProbe, triggerFailoverCheck]);
+  }, [
+    notify,
+    pushLog,
+    settings.probeConcurrency,
+    settings.probeUrl,
+    runProtocolDelayProbe,
+    triggerFailoverCheck,
+  ]);
 
   const handleScreenPool = useCallback(
     async (silent = false) => {
@@ -1130,10 +1158,10 @@ export default function App() {
       screeningPoolRef.current = true;
       setScreeningPool(true);
 
-      const concurrency = Math.max(1, Math.min(8, poolSnapshot.probeConcurrency || 3));
+      const concurrency = Math.max(1, Math.min(6, poolSnapshot.probeConcurrency || 3));
       try {
         const { results, usedFallback, fallbackSkippedUdp, fatalError } =
-          await runProtocolDelayProbe(allSelected, 4500, concurrency);
+          await runProtocolDelayProbe(allSelected, 7000, concurrency);
 
         if (fatalError) {
           if (!silent) {
@@ -1147,6 +1175,7 @@ export default function App() {
         let okCount = 0;
         let failCount = 0;
         const patches = new Map<string, Partial<ProxyNode>>();
+        const failureDetails: string[] = [];
 
         allSelected.forEach((node) => {
           const item = results.get(node.id);
@@ -1159,15 +1188,21 @@ export default function App() {
               lossPercent: 0,
               consecutiveFailures: 0,
               simulatedFault: false,
+              lastError: undefined,
               lastCheckedAt: screenedAt,
             });
           } else {
             failCount += 1;
+            const errText = item.error || '连接超时或不可达';
+            if (failureDetails.length < 15) {
+              failureDetails.push(`${node.name} [${node.protocol}]：${errText}`);
+            }
             patches.set(node.id, {
               latencyMs: null,
               status: 'offline',
               lossPercent: 100,
               consecutiveFailures: (node.consecutiveFailures || 0) + 1,
+              lastError: errText,
               lastCheckedAt: screenedAt,
             });
           }
@@ -1205,6 +1240,7 @@ export default function App() {
             'info',
             'pool::screen',
             `跳板池延迟筛选完成：${okCount} 个可用，${failCount} 个不可用${fallbackNote}`,
+            failureDetails.length > 0 ? failureDetails.join('\n') : undefined,
           );
           notify(`跳板池延迟筛选完成：${okCount} 个可用，${failCount} 个不可用${fallbackNote}`);
         }
