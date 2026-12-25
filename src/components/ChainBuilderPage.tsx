@@ -9,8 +9,17 @@ import {
   Trash2,
   Zap,
 } from 'lucide-react';
-import { ChainHop, HopRole, ProxyChain, ProxyNode, RouteRule, RoutingMode } from '../types/proxy';
+import {
+  ChainHop,
+  HopRole,
+  ProxyChain,
+  ProxyNode,
+  RelayPoolConfig,
+  RouteRule,
+  RoutingMode,
+} from '../types/proxy';
 import { ENCRYPTION_LABELS, PROTOCOL_LABELS, ROLE_LABELS, formatLatency } from '../utils/format';
+import { resolveRelayPool } from '../utils/relayPool';
 
 interface ChainBuilderPageProps {
   chains: ProxyChain[];
@@ -28,6 +37,8 @@ interface ChainBuilderPageProps {
   onAddRule: (rule: Omit<RouteRule, 'id'>) => void;
   onToggleRule: (ruleId: string) => void;
   onDeleteRule: (ruleId: string) => void;
+  relayPool: RelayPoolConfig;
+  onNavigatePool: () => void;
 }
 
 export function ChainBuilderPage({
@@ -46,6 +57,8 @@ export function ChainBuilderPage({
   onAddRule,
   onToggleRule,
   onDeleteRule,
+  relayPool,
+  onNavigatePool,
 }: ChainBuilderPageProps) {
   const [editingChainId, setEditingChainId] = useState(activeChainId);
   const [newRuleName, setNewRuleName] = useState('');
@@ -90,31 +103,42 @@ export function ChainBuilderPage({
     );
   }
 
+  const resolvedPool = resolveRelayPool(relayPool, nodes);
+  const usingPool = Boolean(chain.useRelayPool);
+
   // Validate chain integrity
   const warnings: string[] = [];
   const seenIds = new Set<string>();
   let totalEstLatency = 0;
 
-  chain.hops.forEach((h, i) => {
-    const n = nodeMap.get(h.activeNodeId) || nodeMap.get(h.nodeId);
-    if (!n) {
-      warnings.push(`跳点 0${i + 1} 绑定的节点已不存在`);
-      return;
+  if (usingPool) {
+    if (resolvedPool.entry.activeNodes.length === 0 && resolvedPool.exit.activeNodes.length === 0) {
+      warnings.push('已启用跳板池，但前置池和落地池均未选择节点，请前往「跳板池」勾选候选节点');
+    } else if (resolvedPool.entry.usedFallback || resolvedPool.exit.usedFallback) {
+      warnings.push('跳板池中部分池子暂无在线节点，已临时使用全部已选节点兜底');
     }
-    if (seenIds.has(h.nodeId)) {
-      warnings.push(`检测到重复节点「${n.name}」，可能形成代理环路`);
+  } else {
+    chain.hops.forEach((h, i) => {
+      const n = nodeMap.get(h.activeNodeId) || nodeMap.get(h.nodeId);
+      if (!n) {
+        warnings.push(`跳点 0${i + 1} 绑定的节点已不存在`);
+        return;
+      }
+      if (seenIds.has(h.nodeId)) {
+        warnings.push(`检测到重复节点「${n.name}」，可能形成代理环路`);
+      }
+      seenIds.add(h.nodeId);
+      if (!n.udpSupported && i === chain.hops.length - 1) {
+        warnings.push(`出口节点「${n.name}」不支持 UDP 转发，QUIC/DNS 请求可能降级`);
+      }
+      if (n.latencyMs !== null) totalEstLatency += n.latencyMs;
+      if (i === 0 && chain.hops.length > 1 && h.backupNodeIds.length === 0) {
+        warnings.push('前置跳板未配置备用节点，建议启用「跳板池」或点击下方「全选订阅」');
+      }
+    });
+    if (totalEstLatency > 260) {
+      warnings.push(`链路预估总延迟 ${totalEstLatency}ms 偏高，建议精简中继跳数`);
     }
-    seenIds.add(h.nodeId);
-    if (!n.udpSupported && i === chain.hops.length - 1) {
-      warnings.push(`出口节点「${n.name}」不支持 UDP 转发，QUIC/DNS 请求可能降级`);
-    }
-    if (n.latencyMs !== null) totalEstLatency += n.latencyMs;
-    if (i === 0 && chain.hops.length > 1 && h.backupNodeIds.length === 0) {
-      warnings.push('前置跳板未配置备用节点，建议点击下方「全选订阅」让内核自动选最快节点');
-    }
-  });
-  if (totalEstLatency > 260) {
-    warnings.push(`链路预估总延迟 ${totalEstLatency}ms 偏高，建议精简中继跳数`);
   }
 
   const updateHops = (nextHops: ChainHop[]) => {
@@ -345,8 +369,39 @@ export function ChainBuilderPage({
             </div>
           </div>
 
-          {/* 1-Click Smart Relay Builder: Subscription Pool -> Custom Exit VPS */}
-          {customNodes.length > 0 && subNodes.length > 0 && (
+          {/* Dynamic Relay Pool Mode Toggle */}
+          <div className="rounded-lg bg-slate-50 dark:bg-[#0B0F17] border border-slate-200 dark:border-slate-800 px-4 py-3.5 flex flex-wrap items-center justify-between gap-3">
+            <div className="space-y-0.5 min-w-0">
+              <label className="inline-flex items-center gap-2.5 text-xs font-semibold text-slate-900 dark:text-slate-100 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={usingPool}
+                  onChange={(e) =>
+                    onUpdateChain({
+                      ...chain,
+                      useRelayPool: e.target.checked,
+                      updatedAt: new Date().toISOString().slice(0, 16).replace('T', ' '),
+                    })
+                  }
+                  className="accent-blue-600 w-4 h-4 rounded"
+                />
+                <span>启用跳板池（自动筛选可用节点）</span>
+              </label>
+              <div className="pl-6 text-[11px] text-slate-500 dark:text-slate-400">
+                前置生效 {resolvedPool.entry.activeNodes.length} 个（可用 {resolvedPool.entry.healthyNodes.length} / {resolvedPool.entry.selectedNodes.length}） → 落地生效 {resolvedPool.exit.activeNodes.length} 个（可用 {resolvedPool.exit.healthyNodes.length} / {resolvedPool.exit.selectedNodes.length}）
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={onNavigatePool}
+              className="px-3 py-1.5 text-xs font-medium rounded-md border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#141B29] text-slate-700 dark:text-slate-200 hover:border-blue-500 hover:text-blue-600 dark:hover:text-blue-400 transition-colors whitespace-nowrap shrink-0"
+            >
+              管理跳板池
+            </button>
+          </div>
+
+          {/* 1-Click Smart Relay Builder (only shown in manual hop mode) */}
+          {!usingPool && customNodes.length > 0 && subNodes.length > 0 && (
             <div className="rounded-lg bg-blue-600/8 dark:bg-blue-500/10 border border-blue-500/25 px-4 py-3 flex flex-wrap items-center justify-between gap-3">
               <div className="space-y-0.5 min-w-0">
                 <div className="text-xs font-medium text-blue-700 dark:text-blue-300">
@@ -397,12 +452,68 @@ export function ChainBuilderPage({
             <div className="flex items-center justify-between text-xs text-emerald-600 dark:text-emerald-400 px-1">
               <span className="inline-flex items-center gap-1.5">
                 <CheckCircle2 className="w-3.5 h-3.5" />
-                链路拓扑校验通过，无环路与协议冲突
+                {usingPool ? '跳板池模式已就绪，将自动选择可用且更快的节点' : '链路拓扑校验通过，无环路与协议冲突'}
               </span>
-              <span className="font-mono tabular-nums">预估端到端延迟 {totalEstLatency} ms</span>
+              {!usingPool && (
+                <span className="font-mono tabular-nums">预估端到端延迟 {totalEstLatency} ms</span>
+              )}
             </div>
           )}
 
+          {/* Hops List OR Dynamic Pool Preview */}
+          {usingPool ? (
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+              <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0D131F] p-3.5 space-y-2">
+                <div className="text-xs font-medium text-slate-700 dark:text-slate-300">
+                  当前前置跳板（{resolvedPool.entry.activeNodes.length}）
+                </div>
+                <div className="text-[11px] text-slate-500 dark:text-slate-400 space-y-1">
+                  {resolvedPool.entry.activeNodes.length === 0 ? (
+                    <span>未选择前置节点（将直接连接落地池）</span>
+                  ) : (
+                    resolvedPool.entry.activeNodes.slice(0, 6).map((n) => (
+                      <div key={n.id} className="flex items-center justify-between gap-2">
+                        <span className="truncate">{n.name}</span>
+                        <span className="font-mono tabular-nums shrink-0">
+                          {n.latencyMs !== null ? formatLatency(n.latencyMs) : '待测'}
+                        </span>
+                      </div>
+                    ))
+                  )}
+                  {resolvedPool.entry.activeNodes.length > 6 && (
+                    <div className="text-[10.5px] text-slate-400">
+                      等共 {resolvedPool.entry.activeNodes.length} 个节点
+                    </div>
+                  )}
+                </div>
+              </div>
+              <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0D131F] p-3.5 space-y-2">
+                <div className="text-xs font-medium text-slate-700 dark:text-slate-300">
+                  当前落地跳板（{resolvedPool.exit.activeNodes.length}）
+                </div>
+                <div className="text-[11px] text-slate-500 dark:text-slate-400 space-y-1">
+                  {resolvedPool.exit.activeNodes.length === 0 ? (
+                    <span>未选择落地节点（将直接由前置节点出口）</span>
+                  ) : (
+                    resolvedPool.exit.activeNodes.slice(0, 6).map((n) => (
+                      <div key={n.id} className="flex items-center justify-between gap-2">
+                        <span className="truncate">{n.name}</span>
+                        <span className="font-mono tabular-nums shrink-0">
+                          {n.latencyMs !== null ? formatLatency(n.latencyMs) : '待测'}
+                        </span>
+                      </div>
+                    ))
+                  )}
+                  {resolvedPool.exit.activeNodes.length > 6 && (
+                    <div className="text-[10.5px] text-slate-400">
+                      等共 {resolvedPool.exit.activeNodes.length} 个节点
+                    </div>
+                  )}
+                </div>
+              </div>
+            </div>
+          ) : (
+          <>
           {/* Hops List */}
           <div className="space-y-3">
             {chain.hops.map((hop, idx) => {
@@ -708,6 +819,8 @@ export function ChainBuilderPage({
             <Plus className="w-4 h-4" />
             <span>追加下一级跳点</span>
           </button>
+          </>
+          )}
         </section>
 
         {/* Right: Failover Policy Editor (collapsed by default for simplicity) */}

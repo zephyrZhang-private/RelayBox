@@ -1,6 +1,12 @@
 import { useMemo, useState } from 'react';
 import { Check, Copy, Download } from 'lucide-react';
-import { ClientSettings, ProxyChain, ProxyNode, RouteRule } from '../types/proxy';
+import {
+  ClientSettings,
+  ProxyChain,
+  ProxyNode,
+  RelayPoolConfig,
+  RouteRule,
+} from '../types/proxy';
 import { generateRustTemplates, generateSingboxConfig } from '../utils/singboxGenerator';
 
 interface ConfigExportPageProps {
@@ -9,6 +15,7 @@ interface ConfigExportPageProps {
   nodes: ProxyNode[];
   rules: RouteRule[];
   settings: ClientSettings;
+  relayPool?: RelayPoolConfig;
   onNotify: (msg: string) => void;
 }
 
@@ -122,6 +129,7 @@ export function ConfigExportPage({
   nodes,
   rules,
   settings,
+  relayPool,
   onNotify,
 }: ConfigExportPageProps) {
   const [tab, setTab] = useState<ExportTab>('singbox');
@@ -149,8 +157,8 @@ export function ConfigExportPage({
   );
 
   const singboxJson = useMemo(
-    () => generateSingboxConfig(effectiveChain, chains, nodes, rules, settings),
-    [effectiveChain, chains, nodes, rules, settings],
+    () => generateSingboxConfig(effectiveChain, chains, nodes, rules, settings, relayPool),
+    [effectiveChain, chains, nodes, rules, settings, relayPool],
   );
 
   const rustFiles = useMemo(

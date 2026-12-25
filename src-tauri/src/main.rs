@@ -2,10 +2,13 @@
 
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
-use tauri::{AppHandle, Manager, RunEvent, State};
+use tauri::menu::{Menu, MenuItem};
+use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+use tauri::{AppHandle, Manager, RunEvent, State, WindowEvent};
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::net::TcpStream;
 use tokio::process::{Child, Command};
@@ -261,15 +264,17 @@ fn clear_os_system_proxy() {}
 
 struct SingBoxRuntime {
     child: Option<Child>,
+    active_pid: Arc<AtomicU32>,
     system_proxy_enabled: bool,
     mixed_port: Option<u16>,
     recent_logs: Arc<RwLock<Vec<String>>>,
 }
 
 impl SingBoxRuntime {
-    fn new() -> Self {
+    fn new(active_pid: Arc<AtomicU32>) -> Self {
         Self {
             child: None,
+            active_pid,
             system_proxy_enabled: false,
             mixed_port: None,
             recent_logs: Arc::new(RwLock::new(Vec::new())),
@@ -281,6 +286,7 @@ impl SingBoxRuntime {
             let _ = child.kill().await;
             let _ = child.wait().await;
         }
+        self.active_pid.store(0, Ordering::SeqCst);
         if self.system_proxy_enabled {
             clear_os_system_proxy();
             self.system_proxy_enabled = false;
@@ -331,6 +337,9 @@ impl SingBoxRuntime {
         let mut child = cmd
             .spawn()
             .map_err(|e| format!("无法启动 {}：{e}", binary.display()))?;
+        if let Some(pid) = child.id() {
+            self.active_pid.store(pid, Ordering::SeqCst);
+        }
 
         // Reset and stream stdout/stderr into the rolling runtime log buffer
         {
@@ -367,6 +376,7 @@ impl SingBoxRuntime {
         // Wait briefly to catch immediate config / bind errors from sing-box
         tokio::time::sleep(Duration::from_millis(600)).await;
         if let Ok(Some(status)) = child.try_wait() {
+            self.active_pid.store(0, Ordering::SeqCst);
             tokio::time::sleep(Duration::from_millis(60)).await;
             let detail = self.recent_logs.read().await.join("\n").trim().to_string();
             if detail.is_empty() {
@@ -379,6 +389,7 @@ impl SingBoxRuntime {
             if let Err(err) = set_os_system_proxy(mixed_port) {
                 let _ = child.kill().await;
                 let _ = child.wait().await;
+                self.active_pid.store(0, Ordering::SeqCst);
                 return Err(err);
             }
             self.system_proxy_enabled = true;
@@ -844,11 +855,93 @@ async fn test_proxy_port(port: u16, target_url: Option<String>) -> Result<ProxyT
     })
 }
 
+fn kill_pid_sync(pid: u32) {
+    if pid == 0 {
+        return;
+    }
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        let pid_str = pid.to_string();
+        let _ = std::process::Command::new("taskkill")
+            .args(["/F", "/T", "/PID", &pid_str])
+            .creation_flags(CREATE_NO_WINDOW)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+    #[cfg(unix)]
+    {
+        let pid_str = pid.to_string();
+        let _ = std::process::Command::new("kill")
+            .args(["-9", &pid_str])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+}
+
+fn show_main_window(app: &AppHandle) {
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.show();
+        let _ = window.unminimize();
+        let _ = window.set_focus();
+    }
+}
+
 fn main() {
-    let runtime = Arc::new(RwLock::new(SingBoxRuntime::new()));
+    let active_pid = Arc::new(AtomicU32::new(0));
+    let allow_exit = Arc::new(AtomicBool::new(false));
+    let runtime = Arc::new(RwLock::new(SingBoxRuntime::new(active_pid.clone())));
+    let allow_exit_for_window = allow_exit.clone();
+    let allow_exit_for_menu = allow_exit.clone();
 
     let app = tauri::Builder::default()
         .manage(AppState { runtime })
+        .setup(move |app| {
+            let show_item = MenuItem::with_id(app, "show", "显示主窗口", true, None::<&str>)?;
+            let quit_item = MenuItem::with_id(app, "quit", "退出 RelayBox", true, None::<&str>)?;
+            let menu = Menu::with_items(app, &[&show_item, &quit_item])?;
+
+            let mut tray_builder = TrayIconBuilder::with_id("main-tray")
+                .menu(&menu)
+                .tooltip("RelayBox")
+                .show_menu_on_left_click(false)
+                .on_menu_event(move |app_handle, event| match event.id().as_ref() {
+                    "show" => show_main_window(app_handle),
+                    "quit" => {
+                        allow_exit_for_menu.store(true, Ordering::SeqCst);
+                        app_handle.exit(0);
+                    }
+                    _ => {}
+                })
+                .on_tray_icon_event(|tray, event| {
+                    if let TrayIconEvent::Click {
+                        button: MouseButton::Left,
+                        button_state: MouseButtonState::Up,
+                        ..
+                    } = event
+                    {
+                        show_main_window(tray.app_handle());
+                    }
+                });
+
+            if let Some(icon) = app.default_window_icon() {
+                tray_builder = tray_builder.icon(icon.clone());
+            }
+
+            let tray = tray_builder.build(app)?;
+            app.manage(tray);
+            Ok(())
+        })
+        .on_window_event(move |window, event| {
+            if let WindowEvent::CloseRequested { api, .. } = event {
+                if !allow_exit_for_window.load(Ordering::SeqCst) {
+                    api.prevent_close();
+                    let _ = window.hide();
+                }
+            }
+        })
         .invoke_handler(tauri::generate_handler![
             get_core_status,
             get_core_logs,
@@ -863,8 +956,10 @@ fn main() {
         .build(tauri::generate_context!())
         .expect("构建 RelayBox 桌面端失败");
 
-    app.run(|_app_handle, event| {
+    app.run(move |_app_handle, event| {
         if let RunEvent::Exit = event {
+            let pid = active_pid.swap(0, Ordering::SeqCst);
+            kill_pid_sync(pid);
             // Always restore OS system proxy when closing the desktop app
             clear_os_system_proxy();
         }

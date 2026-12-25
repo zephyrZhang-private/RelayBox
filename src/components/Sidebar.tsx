@@ -3,6 +3,7 @@ import {
   BookOpen,
   FileCode2,
   GitBranch,
+  Layers,
   Moon,
   Server,
   SlidersHorizontal,
@@ -21,6 +22,7 @@ interface SidebarProps {
   onTogglePlatform: () => void;
   nodeCount: number;
   chainCount: number;
+  poolCount?: number;
 }
 
 const NAV_ITEMS: Array<{
@@ -30,6 +32,7 @@ const NAV_ITEMS: Array<{
 }> = [
   { id: 'overview', label: '首页', icon: Activity },
   { id: 'nodes', label: '节点与订阅', icon: Server },
+  { id: 'pool', label: '跳板池', icon: Layers },
   { id: 'chains', label: '链式路由', icon: GitBranch },
   { id: 'config', label: '内核与打包', icon: FileCode2 },
   { id: 'guide', label: '使用说明', icon: BookOpen },
@@ -46,6 +49,7 @@ export function Sidebar({
   onTogglePlatform,
   nodeCount,
   chainCount,
+  poolCount,
 }: SidebarProps) {
   const content = (
     <div className="flex h-full flex-col bg-white dark:bg-[#0C1018] border-r border-slate-200/90 dark:border-white/[0.065]">
@@ -99,7 +103,9 @@ export function Sidebar({
               ? chainCount
               : item.id === 'nodes'
                 ? nodeCount
-                : undefined;
+                : item.id === 'pool' && poolCount !== undefined
+                  ? poolCount
+                  : undefined;
 
           return (
             <button

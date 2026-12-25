@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Menu, Power } from 'lucide-react';
-import { SEED_RULES, SEED_SETTINGS } from './data/seed';
+import { SEED_RELAY_POOL, SEED_RULES, SEED_SETTINGS } from './data/seed';
 import {
   ClientSettings,
   LogEntry,
@@ -8,11 +8,13 @@ import {
   NavSection,
   ProxyChain,
   ProxyNode,
+  RelayPoolConfig,
   RouteRule,
   SubscriptionSource,
 } from './types/proxy';
 import { nowTimeStr } from './utils/format';
 import { isDemoChain, isDemoNode, isDemoSubscription } from './utils/demoDetect';
+import { pruneAndAutoPopulatePool, resolveRelayPool } from './utils/relayPool';
 import { generateSingboxConfig } from './utils/singboxGenerator';
 import { parseSubscriptionPayload } from './utils/parser';
 import { fetchSubscriptionWithHeaders } from './utils/subscriptionFetch';
@@ -20,6 +22,7 @@ import { Sidebar } from './components/Sidebar';
 import { OverviewPage } from './components/OverviewPage';
 import { ChainBuilderPage } from './components/ChainBuilderPage';
 import { NodesPage } from './components/NodesPage';
+import { RelayPoolPage } from './components/RelayPoolPage';
 import { ConfigExportPage } from './components/ConfigExportPage';
 import { GuidePage } from './components/GuidePage';
 import { SettingsLogsPage } from './components/SettingsLogsPage';
@@ -56,6 +59,7 @@ interface PersistedState {
   subscriptions: SubscriptionSource[];
   rules: RouteRule[];
   settings: ClientSettings;
+  relayPool: RelayPoolConfig;
   logs: LogEntry[];
 }
 
@@ -67,6 +71,7 @@ function emptyState(): PersistedState {
     subscriptions: [],
     rules: SEED_RULES,
     settings: SEED_SETTINGS,
+    relayPool: SEED_RELAY_POOL,
     logs: [],
   };
 }
@@ -116,6 +121,16 @@ function parsePersistedJson(raw: string): PersistedState | null {
     const parsed = JSON.parse(raw) as Partial<PersistedState>;
     if (!parsed || typeof parsed !== 'object') return null;
     if (!Array.isArray(parsed.nodes) || !Array.isArray(parsed.chains)) return null;
+    const rawPool: RelayPoolConfig = {
+      ...SEED_RELAY_POOL,
+      ...(parsed.relayPool || {}),
+      entryPoolIds: Array.isArray(parsed.relayPool?.entryPoolIds)
+        ? parsed.relayPool.entryPoolIds
+        : [],
+      exitPoolIds: Array.isArray(parsed.relayPool?.exitPoolIds)
+        ? parsed.relayPool.exitPoolIds
+        : [],
+    };
     const base: PersistedState = {
       nodes: parsed.nodes,
       chains: parsed.chains,
@@ -123,9 +138,14 @@ function parsePersistedJson(raw: string): PersistedState | null {
       subscriptions: Array.isArray(parsed.subscriptions) ? parsed.subscriptions : [],
       rules: Array.isArray(parsed.rules) ? parsed.rules : SEED_RULES,
       settings: { ...SEED_SETTINGS, ...(parsed.settings || {}) },
+      relayPool: rawPool,
       logs: Array.isArray(parsed.logs) ? parsed.logs : [],
     };
-    return stripLegacyDemoItems(base);
+    const stripped = stripLegacyDemoItems(base);
+    return {
+      ...stripped,
+      relayPool: pruneAndAutoPopulatePool(stripped.relayPool, stripped.nodes),
+    };
   } catch {
     return null;
   }
@@ -135,6 +155,7 @@ const TUN_OFF_MIGRATION_KEY = 'relaybox_tun_default_off_v1';
 const ROUTING_MODE_MIGRATION_KEY = 'relaybox_routing_bypass_cn_v1';
 const MUX_OFF_MIGRATION_KEY = 'relaybox_mux_default_off_v1';
 const PROBE_URL_MIGRATION_KEY = 'relaybox_probe_cloudflare_v1';
+const RELAY_POOL_INIT_KEY = 'relaybox_relay_pool_init_v1';
 
 function loadState(): PersistedState {
   try {
@@ -144,6 +165,7 @@ function loadState(): PersistedState {
       localStorage.setItem(ROUTING_MODE_MIGRATION_KEY, '1');
       localStorage.setItem(MUX_OFF_MIGRATION_KEY, '1');
       localStorage.setItem(PROBE_URL_MIGRATION_KEY, '1');
+      localStorage.setItem(RELAY_POOL_INIT_KEY, '1');
       return emptyState();
     }
     let state = parsePersistedJson(raw) ?? emptyState();
@@ -198,6 +220,23 @@ function loadState(): PersistedState {
         };
       }
     }
+    if (!localStorage.getItem(RELAY_POOL_INIT_KEY)) {
+      localStorage.setItem(RELAY_POOL_INIT_KEY, '1');
+      if (
+        state.relayPool.entryPoolIds.length === 0 &&
+        state.relayPool.exitPoolIds.length === 0 &&
+        state.nodes.length > 0
+      ) {
+        state = {
+          ...state,
+          relayPool: {
+            ...state.relayPool,
+            entryPoolIds: state.nodes.filter((n) => Boolean(n.subscriptionId)).map((n) => n.id),
+            exitPoolIds: state.nodes.filter((n) => !n.subscriptionId).map((n) => n.id),
+          },
+        };
+      }
+    }
     return state;
   } catch {
     return emptyState();
@@ -207,6 +246,7 @@ function loadState(): PersistedState {
 const SECTION_TITLES: Record<NavSection, string> = {
   overview: '首页',
   nodes: '节点与订阅',
+  pool: '跳板池',
   chains: '链式路由',
   config: '内核与打包',
   guide: '使用说明',
@@ -229,11 +269,15 @@ export default function App() {
   const [subscriptions, setSubscriptions] = useState<SubscriptionSource[]>(initial.subscriptions);
   const [rules, setRules] = useState<RouteRule[]>(initial.rules);
   const [settings, setSettings] = useState<ClientSettings>(initial.settings);
+  const [relayPool, setRelayPool] = useState<RelayPoolConfig>(initial.relayPool);
+  const [screeningPool, setScreeningPool] = useState(false);
   const [logs, setLogs] = useState<LogEntry[]>(initial.logs);
   const [toast, setToast] = useState<string | null>(null);
   const toastTimerRef = useRef<number | null>(null);
   const isSyncingFromStorageRef = useRef(false);
   const hasWarnedStorageRef = useRef(false);
+  const screeningPoolRef = useRef(false);
+  const lastAppliedPoolSigRef = useRef('');
 
   const activeChain = useMemo<ProxyChain | null>(
     () => chains.find((c) => c.id === activeChainId) || chains[0] || null,
@@ -284,6 +328,7 @@ export default function App() {
       subscriptions,
       rules,
       settings,
+      relayPool,
       logs: logs.slice(0, 60),
     };
     try {
@@ -295,7 +340,7 @@ export default function App() {
         notify('本地存储空间不足或被浏览器限制，请及时「导出备份」');
       }
     }
-  }, [nodes, chains, activeChainId, subscriptions, rules, settings, logs, notify]);
+  }, [nodes, chains, activeChainId, subscriptions, rules, settings, relayPool, logs, notify]);
 
   // Cross-tab sync: keep multiple tabs consistent without overwriting new nodes
   useEffect(() => {
@@ -310,6 +355,7 @@ export default function App() {
       setSubscriptions(incoming.subscriptions);
       setRules(incoming.rules);
       setSettings(incoming.settings);
+      setRelayPool(incoming.relayPool);
       setLogs(incoming.logs);
     };
     window.addEventListener('storage', handleStorage);
@@ -318,6 +364,8 @@ export default function App() {
 
   const nodesRef = useRef(nodes);
   nodesRef.current = nodes;
+  const relayPoolRef = useRef(relayPool);
+  relayPoolRef.current = relayPool;
 
   const refreshCoreStatus = useCallback(
     async (logOnMount = false) => {
@@ -411,6 +459,7 @@ export default function App() {
         nodes?: ProxyNode[];
         rules?: RouteRule[];
         settings?: ClientSettings;
+        relayPool?: RelayPoolConfig;
       },
       reason: string,
     ) => {
@@ -421,12 +470,14 @@ export default function App() {
       const nextChains = overrides.chains ?? chains;
       const nextNodes = overrides.nodes ?? nodes;
       const nextRules = overrides.rules ?? rules;
+      const nextPool = overrides.relayPool ?? relayPool;
       const targetChain =
         overrides.activeChain ??
         nextChains.find((c) => c.id === activeChainId) ??
         nextChains[0] ??
         null;
-      if (!targetChain || targetChain.hops.length === 0) return;
+      if (!targetChain) return;
+      if (!targetChain.useRelayPool && targetChain.hops.length === 0) return;
 
       try {
         const configJson = generateSingboxConfig(
@@ -435,12 +486,16 @@ export default function App() {
           nextNodes,
           nextRules,
           nextSettings,
+          nextPool,
         );
         await invoke('apply_chain_config', {
           configJson,
           mixedPort: nextSettings.mixedPort,
           enableSystemProxy: nextSettings.systemProxy,
         });
+        if (targetChain.useRelayPool) {
+          lastAppliedPoolSigRef.current = resolveRelayPool(nextPool, nextNodes).signature;
+        }
         pushLog('info', 'core::singbox', `已热重载内核配置：${reason}`);
         notify(`${reason}（已立即生效）`);
       } catch (err) {
@@ -449,7 +504,7 @@ export default function App() {
         notify(`配置未生效，请点右上角重连：${rawMsg.slice(0, 60)}`);
       }
     },
-    [connected, settings, chains, nodes, rules, activeChainId, pushLog, notify],
+    [connected, settings, chains, nodes, rules, relayPool, activeChainId, pushLog, notify],
   );
 
   const handleToggleConnection = async () => {
@@ -480,8 +535,22 @@ export default function App() {
       return;
     }
 
-    let targetChain = activeChain && activeChain.hops.length > 0 ? activeChain : null;
+    let targetChain =
+      activeChain && (activeChain.hops.length > 0 || activeChain.useRelayPool)
+        ? activeChain
+        : null;
     let nextChains = chains;
+
+    if (targetChain?.useRelayPool) {
+      const resolvedPool = resolveRelayPool(relayPool, nodes);
+      if (
+        resolvedPool.entry.activeNodes.length === 0 &&
+        resolvedPool.exit.activeNodes.length === 0
+      ) {
+        notify('跳板池暂无可用节点，请先前往「跳板池」勾选节点');
+        return;
+      }
+    }
 
     // Auto-create a single-hop chain when user imported nodes/subscription and clicks Connect directly
     if (!targetChain) {
@@ -551,12 +620,16 @@ export default function App() {
         nodes,
         rules,
         settings,
+        relayPool,
       );
       await invoke('apply_chain_config', {
         configJson,
         mixedPort: settings.mixedPort,
         enableSystemProxy: settings.systemProxy,
       });
+      if (targetChain.useRelayPool) {
+        lastAppliedPoolSigRef.current = resolveRelayPool(relayPool, nodes).signature;
+      }
       setConnected(true);
       const modeLabel =
         settings.routingMode === 'selected'
@@ -749,6 +822,131 @@ export default function App() {
     }
   }, [notify, pushLog, settings.probeConcurrency, triggerFailoverCheck]);
 
+  const handleScreenPool = useCallback(
+    async (silent = false) => {
+      if (screeningPoolRef.current) return;
+      const invoke = getTauriInvoke();
+      if (!invoke) {
+        if (!silent) {
+          notify('网页版无法直接探测真实节点延迟，请在桌面端进行跳板池筛选');
+        }
+        return;
+      }
+
+      const poolSnapshot = relayPoolRef.current;
+      const targetIdSet = new Set([
+        ...poolSnapshot.entryPoolIds,
+        ...poolSnapshot.exitPoolIds,
+      ]);
+      const targets = nodesRef.current.filter((n) => targetIdSet.has(n.id));
+      if (targets.length === 0) {
+        if (!silent) notify('跳板池暂无已选节点，请先勾选前置或落地候选');
+        return;
+      }
+
+      screeningPoolRef.current = true;
+      setScreeningPool(true);
+
+      const concurrency = Math.max(1, Math.min(6, poolSnapshot.probeConcurrency || 3));
+      let cursor = 0;
+      let okCount = 0;
+      let failCount = 0;
+      const patches = new Map<string, Partial<ProxyNode>>();
+
+      const worker = async () => {
+        while (cursor < targets.length) {
+          const idx = cursor++;
+          const node = targets[idx];
+          try {
+            const rtt = await invoke<number>('probe_node_tcp', {
+              server: node.server,
+              port: node.port,
+              timeoutMs: 3000,
+            });
+            okCount += 1;
+            patches.set(node.id, {
+              latencyMs: rtt,
+              status: rtt > 250 ? 'degraded' : 'online',
+              lossPercent: 0,
+              consecutiveFailures: 0,
+              simulatedFault: false,
+              lastCheckedAt: nowTimeStr(),
+            });
+          } catch {
+            failCount += 1;
+            patches.set(node.id, {
+              latencyMs: null,
+              status: 'offline',
+              lossPercent: 100,
+              consecutiveFailures: (node.consecutiveFailures || 0) + 1,
+              lastCheckedAt: nowTimeStr(),
+            });
+          }
+        }
+      };
+
+      try {
+        await Promise.all(
+          Array.from({ length: Math.min(concurrency, targets.length) }, () => worker()),
+        );
+        const screenedAt = nowTimeStr();
+        const updatedNodes = nodesRef.current.map((n) => {
+          const patch = patches.get(n.id);
+          return patch ? { ...n, ...patch } : n;
+        });
+        const updatedPool: RelayPoolConfig = {
+          ...relayPoolRef.current,
+          lastScreenedAt: screenedAt,
+        };
+        setNodes(updatedNodes);
+        setRelayPool(updatedPool);
+
+        // Only reload sing-box when a pool-driven chain is connected AND active pool membership changed
+        const active = chains.find((c) => c.id === activeChainId) || chains[0] || null;
+        if (connected && active?.useRelayPool) {
+          const nextSig = resolveRelayPool(updatedPool, updatedNodes).signature;
+          if (nextSig !== lastAppliedPoolSigRef.current) {
+            await reapplyIfConnected(
+              { nodes: updatedNodes, relayPool: updatedPool, activeChain: active },
+              '跳板池节点变化，已自动更新链路',
+            );
+          }
+        }
+
+        if (!silent) {
+          pushLog(
+            'info',
+            'pool::screen',
+            `跳板池筛选完成：${okCount} 个可用，${failCount} 个不可用`,
+          );
+          notify(`跳板池筛选完成：${okCount} 个可用，${failCount} 个不可用`);
+        }
+      } finally {
+        screeningPoolRef.current = false;
+        setScreeningPool(false);
+      }
+    },
+    [notify, pushLog, chains, activeChainId, connected, reapplyIfConnected],
+  );
+
+  // Lightweight resource-friendly periodic pool screening (desktop only)
+  useEffect(() => {
+    if (!relayPool.backgroundProbeEnabled) return;
+    if (!getTauriInvoke()) return;
+    const intervalMs = Math.max(30, relayPool.probeIntervalSec || 60) * 1000;
+    const timer = window.setInterval(() => {
+      if (relayPoolRef.current.pauseProbeWhenHidden && document.hidden) return;
+      if (
+        relayPoolRef.current.entryPoolIds.length === 0 &&
+        relayPoolRef.current.exitPoolIds.length === 0
+      ) {
+        return;
+      }
+      void handleScreenPool(true);
+    }, intervalMs);
+    return () => window.clearInterval(timer);
+  }, [relayPool.backgroundProbeEnabled, relayPool.probeIntervalSec, handleScreenPool]);
+
   const handleToggleFault = useCallback(
     (nodeId: string) => {
       setNodes((prev) => {
@@ -879,6 +1077,14 @@ export default function App() {
     const cleanNodes = newNodes.map((n) => ({ ...n, isDemo: false }));
     setSubscriptions((prev) => [{ ...sub, isDemo: false }, ...prev]);
     setNodes((prev) => [...cleanNodes, ...prev]);
+    if (relayPool.autoIncludeSubs && cleanNodes.length > 0) {
+      setRelayPool((prev) => ({
+        ...prev,
+        entryPoolIds: Array.from(
+          new Set([...prev.entryPoolIds, ...cleanNodes.map((n) => n.id)]),
+        ),
+      }));
+    }
     pushLog(
       'info',
       'sub::import',
@@ -963,7 +1169,20 @@ export default function App() {
         return { ...incoming, isDemo: false };
       });
 
-      setNodes([...reconciledSubNodes, ...otherNodes]);
+      const mergedNodes = [...reconciledSubNodes, ...otherNodes];
+      setNodes(mergedNodes);
+      setRelayPool((prev) => {
+        const pruned = pruneAndAutoPopulatePool(prev, mergedNodes);
+        if (prev.autoIncludeSubs) {
+          return {
+            ...pruned,
+            entryPoolIds: Array.from(
+              new Set([...pruned.entryPoolIds, ...reconciledSubNodes.map((n) => n.id)]),
+            ),
+          };
+        }
+        return pruned;
+      });
       setSubscriptions((prev) =>
         prev.map((s) => {
           if (s.id !== sub.id) return s;
@@ -1017,7 +1236,7 @@ export default function App() {
 
   const handleExportBackup = () => {
     const payload = JSON.stringify(
-      { nodes, chains, activeChainId, subscriptions, rules, settings },
+      { nodes, chains, activeChainId, subscriptions, rules, settings, relayPool },
       null,
       2,
     );
@@ -1061,6 +1280,23 @@ export default function App() {
       setNodes(mergedNodes);
       setSubscriptions(mergedSubs);
       setChains(mergedChains);
+      if (parsed.relayPool && typeof parsed.relayPool === 'object') {
+        setRelayPool((prev) =>
+          pruneAndAutoPopulatePool(
+            {
+              ...prev,
+              ...parsed.relayPool,
+              entryPoolIds: Array.isArray(parsed.relayPool?.entryPoolIds)
+                ? Array.from(new Set([...prev.entryPoolIds, ...parsed.relayPool.entryPoolIds]))
+                : prev.entryPoolIds,
+              exitPoolIds: Array.isArray(parsed.relayPool?.exitPoolIds)
+                ? Array.from(new Set([...prev.exitPoolIds, ...parsed.relayPool.exitPoolIds]))
+                : prev.exitPoolIds,
+            },
+            mergedNodes,
+          ),
+        );
+      }
       if (!activeChainId && mergedChains[0]) {
         setActiveChainId(mergedChains[0].id);
       }
@@ -1099,6 +1335,9 @@ export default function App() {
         }
         nodeCount={nodes.length}
         chainCount={chains.length}
+        poolCount={
+          new Set([...relayPool.entryPoolIds, ...relayPool.exitPoolIds]).size
+        }
       />
 
       <div className="flex-1 flex flex-col min-w-0">
@@ -1170,6 +1409,12 @@ export default function App() {
               onAddNode={(node) => {
                 const realNode: ProxyNode = { ...node, isDemo: false };
                 setNodes((prev) => [realNode, ...prev]);
+                if (relayPool.autoIncludeCustom && !realNode.subscriptionId) {
+                  setRelayPool((prev) => ({
+                    ...prev,
+                    exitPoolIds: Array.from(new Set([...prev.exitPoolIds, realNode.id])),
+                  }));
+                }
                 pushLog(
                   'info',
                   'nodes::add',
@@ -1191,6 +1436,11 @@ export default function App() {
               }}
               onDeleteNode={(nodeId) => {
                 setNodes((prev) => prev.filter((n) => n.id !== nodeId));
+                setRelayPool((prev) => ({
+                  ...prev,
+                  entryPoolIds: prev.entryPoolIds.filter((id) => id !== nodeId),
+                  exitPoolIds: prev.exitPoolIds.filter((id) => id !== nodeId),
+                }));
                 setChains((prev) =>
                   prev.map((c) => ({
                     ...c,
@@ -1208,10 +1458,32 @@ export default function App() {
             />
           )}
 
+          {section === 'pool' && (
+            <RelayPoolPage
+              nodes={nodes}
+              subscriptions={subscriptions}
+              pool={relayPool}
+              screening={screeningPool}
+              onUpdatePool={(next) => {
+                setRelayPool(next);
+                if (connected && activeChain?.useRelayPool) {
+                  const nextSig = resolveRelayPool(next, nodes).signature;
+                  if (nextSig !== lastAppliedPoolSigRef.current) {
+                    void reapplyIfConnected({ relayPool: next }, '跳板池已更新');
+                  }
+                }
+              }}
+              onScreenPool={() => void handleScreenPool(false)}
+              onNavigateChains={() => setSection('chains')}
+            />
+          )}
+
           {section === 'chains' && (
             <ChainBuilderPage
               chains={chains}
               activeChainId={activeChain?.id || ''}
+              relayPool={relayPool}
+              onNavigatePool={() => setSection('pool')}
               onSelectChain={(id) => {
                 setActiveChainId(id);
                 const nextChain = chains.find((c) => c.id === id) || null;
@@ -1236,7 +1508,21 @@ export default function App() {
                   notify(`已切换为${modeLabel}`);
                 }
               }}
-              onUpdateChain={handleUpdateChain}
+              onUpdateChain={(updated) => {
+                const prev = chains.find((c) => c.id === updated.id);
+                handleUpdateChain(updated);
+                if (
+                  connected &&
+                  updated.id === activeChainId &&
+                  prev?.useRelayPool !== updated.useRelayPool
+                ) {
+                  const nextChains = chains.map((c) => (c.id === updated.id ? updated : c));
+                  void reapplyIfConnected(
+                    { activeChain: updated, chains: nextChains },
+                    updated.useRelayPool ? '已启用跳板池' : '已切回手动链路',
+                  );
+                }
+              }}
               onCreateChain={handleCreateChain}
               onDuplicateChain={handleDuplicateChain}
               onDeleteChain={handleDeleteChain}
@@ -1279,6 +1565,7 @@ export default function App() {
               nodes={nodes}
               rules={rules}
               settings={settings}
+              relayPool={relayPool}
               onNotify={notify}
             />
           )}

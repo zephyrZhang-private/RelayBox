@@ -1,4 +1,11 @@
-import { ClientSettings, ProxyChain, ProxyNode, RouteRule } from '../types/proxy';
+import {
+  ClientSettings,
+  ProxyChain,
+  ProxyNode,
+  RelayPoolConfig,
+  RouteRule,
+} from '../types/proxy';
+import { resolveRelayPool } from './relayPool';
 
 function buildNodeOutbound(
   node: ProxyNode,
@@ -226,6 +233,7 @@ export function generateSingboxConfig(
   nodes: ProxyNode[],
   rules: RouteRule[],
   settings: ClientSettings,
+  relayPool?: RelayPoolConfig,
 ): string {
   const nodeMap = new Map(nodes.map((n) => [n.id, n]));
   const outbounds: Array<Record<string, unknown>> = [];
@@ -246,6 +254,62 @@ export function generateSingboxConfig(
     const connectTimeoutMs = chain.failover.enabled
       ? chain.failover.timeoutMs
       : undefined;
+
+    const pushPoolLayer = (
+      layerNodes: ProxyNode[],
+      layerLabel: 'entry' | 'exit',
+      detourTag: string | undefined,
+    ): string | undefined => {
+      if (layerNodes.length === 0) return detourTag;
+      const layerTags: string[] = [];
+      layerNodes.forEach((pNode) => {
+        const pTag = allocUniqueTag(`${chain.id}-pool-${layerLabel}-${pNode.tag}`, pNode.id);
+        outbounds.push(
+          buildNodeOutbound(pNode, detourTag, false, false, pTag, connectTimeoutMs),
+        );
+        addedTags.add(pTag);
+        layerTags.push(pTag);
+      });
+      if (layerTags.length === 1) {
+        return layerTags[0];
+      }
+      const groupTag = allocUniqueTag(`${chain.id}-pool-${layerLabel}-auto`, layerLabel);
+      // Keep urltest probe interval gentle (>= 10s) and idle_timeout=5m to save CPU, sockets & traffic
+      const poolIntervalSec = Math.max(
+        10,
+        Math.round(relayPool?.probeIntervalSec ? Math.min(relayPool.probeIntervalSec, 60) : 30),
+      );
+      outbounds.push({
+        type: 'urltest',
+        tag: groupTag,
+        outbounds: layerTags,
+        url: settings.probeUrl,
+        interval: `${poolIntervalSec}s`,
+        tolerance: chain.failover.preferLowJitter ? 50 : 25,
+        idle_timeout: '5m',
+        interrupt_exist_connections: true,
+      });
+      addedTags.add(groupTag);
+      return groupTag;
+    };
+
+    if (chain.useRelayPool && relayPool) {
+      const resolved = resolveRelayPool(relayPool, nodes);
+      if (resolved.entry.activeNodes.length > 0 || resolved.exit.activeNodes.length > 0) {
+        previousTag = pushPoolLayer(resolved.entry.activeNodes, 'entry', undefined);
+        previousTag = pushPoolLayer(resolved.exit.activeNodes, 'exit', previousTag);
+        if (previousTag && !addedTags.has(chain.id)) {
+          outbounds.push({
+            type: 'selector',
+            tag: chain.id,
+            outbounds: [previousTag],
+            default: previousTag,
+          });
+          addedTags.add(chain.id);
+        }
+        return;
+      }
+    }
 
     chain.hops.forEach((hop, idx) => {
       const activeNode = nodeMap.get(hop.activeNodeId) || nodeMap.get(hop.nodeId);
@@ -286,7 +350,7 @@ export function generateSingboxConfig(
       // Wrap multi-candidate hops in a fast-switching urltest group
       if (candidateTags.length > 1 && chain.failover.enabled) {
         const urltestTag = allocUniqueTag(`${chain.id}-hop${idx + 1}-auto`, `h${idx + 1}`);
-        const intervalSec = Math.max(1, Math.round(chain.failover.probeIntervalSec || 3));
+        const intervalSec = Math.max(3, Math.round(chain.failover.probeIntervalSec || 10));
         const toleranceMs = chain.failover.preferLowJitter ? 30 : 10;
         outbounds.push({
           type: 'urltest',
@@ -316,10 +380,19 @@ export function generateSingboxConfig(
     }
   };
 
-  // Prioritize active chain first, then others referenced in rules
+  // Only emit active chain + inactive chains explicitly referenced by enabled rules
+  // to avoid wasting RAM and spawning unnecessary background urltest probes.
+  const referencedChainIds = new Set<string>();
+  rules.forEach((r) => {
+    if (r.enabled && r.action === 'chain' && r.targetChainId) {
+      referencedChainIds.add(r.targetChainId);
+    }
+  });
   pushChainOutbounds(activeChain);
   allChains.forEach((c) => {
-    if (c.id !== activeChain.id) pushChainOutbounds(c);
+    if (c.id !== activeChain.id && referencedChainIds.has(c.id)) {
+      pushChainOutbounds(c);
+    }
   });
 
   outbounds.push({ type: 'direct', tag: 'direct' });

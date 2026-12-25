@@ -3,6 +3,7 @@ import {
   LogEntry,
   ProxyChain,
   ProxyNode,
+  RelayPoolConfig,
   RouteRule,
   SubscriptionSource,
   TrafficSample,
@@ -461,6 +462,19 @@ export const SEED_SETTINGS: ClientSettings = {
   autoStart: true,
   systemProxy: true,
   githubRepo: '',
+};
+
+export const SEED_RELAY_POOL: RelayPoolConfig = {
+  entryPoolIds: [],
+  exitPoolIds: [],
+  autoFilter: true,
+  autoIncludeSubs: true,
+  autoIncludeCustom: true,
+  probeIntervalSec: 60,
+  probeConcurrency: 3,
+  maxActivePerPool: 8,
+  pauseProbeWhenHidden: true,
+  backgroundProbeEnabled: true,
 };
 
 export const SEED_LOGS: LogEntry[] = [

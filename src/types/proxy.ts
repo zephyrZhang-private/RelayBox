@@ -95,8 +95,32 @@ export interface ProxyChain {
   description: string;
   hops: ChainHop[];
   failover: FailoverPolicy;
+  /** When enabled, dynamically builds entry and exit hops from the auto-filtered relay pool */
+  useRelayPool?: boolean;
   updatedAt: string;
   isDemo?: boolean;
+}
+
+export interface RelayPoolConfig {
+  entryPoolIds: string[];
+  exitPoolIds: string[];
+  /** Automatically filter out offline/faulted nodes from active pool candidates */
+  autoFilter: boolean;
+  /** Automatically add newly imported/synced subscription nodes into entry pool */
+  autoIncludeSubs: boolean;
+  /** Automatically add newly added custom nodes into exit pool */
+  autoIncludeCustom: boolean;
+  /** Lightweight background probe interval in seconds (resource-friendly default: 60s) */
+  probeIntervalSec: number;
+  /** Max concurrent TCP probes during pool screening (gentle on sockets & CPU) */
+  probeConcurrency: number;
+  /** Max healthy nodes kept per urltest group in sing-box to minimize RAM/probe overhead */
+  maxActivePerPool: number;
+  /** Pause background timer probes when the main window is hidden in tray */
+  pauseProbeWhenHidden: boolean;
+  /** Enable periodic dynamic pool screening in desktop app */
+  backgroundProbeEnabled: boolean;
+  lastScreenedAt?: string;
 }
 
 export interface SubscriptionSource {
@@ -167,4 +191,4 @@ export interface ClientSettings {
   githubRepo?: string;
 }
 
-export type NavSection = 'overview' | 'chains' | 'nodes' | 'config' | 'guide' | 'settings';
+export type NavSection = 'overview' | 'nodes' | 'pool' | 'chains' | 'config' | 'guide' | 'settings';
