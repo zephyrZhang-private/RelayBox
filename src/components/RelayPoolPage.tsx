@@ -101,7 +101,7 @@ export function RelayPoolPage({
 
   const renderStatus = (node: ProxyNode) => {
     if (node.status === 'probing') {
-      return <span className="text-[11px] text-blue-600 dark:text-blue-400">测速中</span>;
+      return <span className="text-[11px] text-blue-600 dark:text-blue-400">测试中</span>;
     }
     if (node.simulatedFault || node.status === 'offline') {
       return <span className="text-[11px] text-red-500">不可用</span>;
@@ -289,7 +289,7 @@ export function RelayPoolPage({
             className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium rounded-lg bg-blue-600 hover:bg-blue-500 text-white disabled:opacity-60 whitespace-nowrap"
           >
             <RefreshCw className={`w-3.5 h-3.5 ${screening ? 'animate-spin' : ''}`} />
-            <span>{screening ? '筛选测速中...' : '立即筛选测速'}</span>
+            <span>{screening ? '延迟筛选中...' : '立即筛选延迟'}</span>
           </button>
         </div>
       </section>
@@ -337,7 +337,7 @@ export function RelayPoolPage({
           </h3>
           <HelpTip
             align="left"
-            text="限制后台探测频率与生效节点上限，减少内存、CPU 和测速流量占用。"
+            text="按各节点真实协议（含 UDP）并发探测延迟并限制后台频率与生效上限，减少内存、CPU 和流量占用。"
           />
         </div>
 
@@ -422,7 +422,7 @@ export function RelayPoolPage({
 
           <div>
             <label className="block text-xs text-slate-500 dark:text-slate-400 mb-1.5">
-              单次测速并发
+              单次探测并发
             </label>
             <select
               value={pool.probeConcurrency}

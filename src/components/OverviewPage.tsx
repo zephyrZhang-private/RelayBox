@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { ArrowRight, ArrowRightLeft, Plus, RefreshCw } from 'lucide-react';
+import { ArrowRight, ArrowRightLeft, Gauge, Plus, RefreshCw } from 'lucide-react';
 import { ClientSettings, ProxyChain, ProxyNode } from '../types/proxy';
 import {
   ENCRYPTION_LABELS,
@@ -18,6 +18,17 @@ export interface ActiveChainTestResult {
   message?: string;
 }
 
+export interface ActiveChainSpeedResult {
+  ok: boolean;
+  speedMbps: number;
+  speedMBs: number;
+  bytesDownloaded: number;
+  durationMs: number;
+  latencyMs: number;
+  testedAt: string;
+  message?: string;
+}
+
 interface OverviewPageProps {
   chains: ProxyChain[];
   activeChain: ProxyChain | null;
@@ -26,8 +37,11 @@ interface OverviewPageProps {
   settings: ClientSettings;
   connected: boolean;
   testingChain: boolean;
+  speedTestingChain: boolean;
   chainTestResult: ActiveChainTestResult | null;
+  chainSpeedResult: ActiveChainSpeedResult | null;
   onTestActiveChain: () => void;
+  onSpeedTestActiveChain: () => void;
   onManualSwitchHopBackup: (chainId: string, hopId: string, targetNodeId: string) => void;
   onNavigateConfig: () => void;
   onNavigateBuilder: () => void;
@@ -43,8 +57,11 @@ export function OverviewPage({
   settings,
   connected,
   testingChain,
+  speedTestingChain,
   chainTestResult,
+  chainSpeedResult,
   onTestActiveChain,
+  onSpeedTestActiveChain,
   onManualSwitchHopBackup,
   onNavigateConfig,
   onNavigateBuilder,
@@ -195,15 +212,31 @@ export function OverviewPage({
               type="button"
               onClick={onTestActiveChain}
               disabled={testingChain}
-              className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium rounded-lg bg-blue-600 hover:bg-blue-500 text-white disabled:opacity-60 whitespace-nowrap"
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium rounded-lg border border-slate-200 dark:border-white/[0.08] text-slate-700 dark:text-slate-200 bg-white dark:bg-[#121824] hover:bg-slate-50 dark:hover:bg-white/[0.06] disabled:opacity-60 whitespace-nowrap"
             >
               <RefreshCw className={`w-3.5 h-3.5 ${testingChain ? 'animate-spin' : ''}`} />
-              <span>{testingChain ? '测速中...' : '测速'}</span>
+              <span>{testingChain ? '测试中...' : '延迟测试'}</span>
             </button>
             <HelpTip
               align="right"
               side="bottom"
-              text="仅通过当前已连接的本地代理发起一次端到端延迟测试，不会逐个探测节点，也不会触发切换或中断连接。"
+              text="仅通过当前已连接链路发送一次轻量请求测量端到端延迟（ms），不会触发节点切换或中断连接。"
+            />
+          </div>
+          <div className="inline-flex items-center gap-1.5">
+            <button
+              type="button"
+              onClick={onSpeedTestActiveChain}
+              disabled={speedTestingChain}
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium rounded-lg bg-blue-600 hover:bg-blue-500 text-white disabled:opacity-60 whitespace-nowrap"
+            >
+              <Gauge className={`w-3.5 h-3.5 ${speedTestingChain ? 'animate-pulse' : ''}`} />
+              <span>{speedTestingChain ? '测速中...' : '测速'}</span>
+            </button>
+            <HelpTip
+              align="right"
+              side="bottom"
+              text="通过当前已连接的代理链路执行真实下载测速（上限 10 MB），显示实际带宽 Mbps 与 MB/s，不会重启内核或切换节点。"
             />
           </div>
         </div>
@@ -312,12 +345,12 @@ export function OverviewPage({
         )}
       </section>
 
-      {/* Calm 3-item summary strip */}
-      <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+      {/* Calm 4-item summary strip */}
+      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
         <div className="surface-panel p-4 space-y-1">
           <div className="text-xs text-slate-500 dark:text-slate-400 flex items-center gap-1.5">
-            <span>当前链路实测</span>
-            <HelpTip text="点击右上角「测速」测试当前已连接链路的实际端到端延迟" />
+            <span>当前链路延迟</span>
+            <HelpTip text="点击右上角「延迟测试」获取当前已连接链路的实际端到端延迟（ms）" />
           </div>
           <div
             className={`text-sm font-semibold font-mono tabular-nums ${
@@ -333,12 +366,44 @@ export function OverviewPage({
             {!connected
               ? '未连接'
               : testingChain
-                ? '测速中...'
+                ? '测试中...'
                 : !chainTestResult
                   ? '未测试'
                   : chainTestResult.ok
                     ? `${chainTestResult.latencyMs} ms`
                     : '测试失败'}
+          </div>
+        </div>
+        <div className="surface-panel p-4 space-y-1">
+          <div className="text-xs text-slate-500 dark:text-slate-400 flex items-center gap-1.5">
+            <span>当前链路速度</span>
+            <HelpTip text="点击右上角「测速」执行真实下载带宽测试（Mbps / MB/s）" />
+          </div>
+          <div
+            className={`text-sm font-semibold font-mono tabular-nums ${
+              !connected
+                ? 'text-slate-400 dark:text-slate-500'
+                : !chainSpeedResult
+                  ? 'text-slate-900 dark:text-slate-100'
+                  : chainSpeedResult.ok
+                    ? 'text-blue-600 dark:text-blue-400'
+                    : 'text-red-500'
+            }`}
+          >
+            {!connected
+              ? '未连接'
+              : speedTestingChain
+                ? '测速中...'
+                : !chainSpeedResult
+                  ? '未测速'
+                  : chainSpeedResult.ok
+                    ? `${chainSpeedResult.speedMbps.toFixed(1)} Mbps`
+                    : '测速失败'}
+            {connected && !speedTestingChain && chainSpeedResult?.ok && (
+              <span className="ml-1.5 text-[11px] font-normal text-slate-500 dark:text-slate-400">
+                ({chainSpeedResult.speedMBs.toFixed(2)} MB/s)
+              </span>
+            )}
           </div>
         </div>
         <div className="surface-panel p-4 space-y-1">

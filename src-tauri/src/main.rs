@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -12,8 +13,9 @@ use tauri::{AppHandle, Manager, RunEvent, State, WindowEvent};
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::net::TcpStream;
 use tokio::process::{Child, Command};
-use tokio::sync::RwLock;
+use tokio::sync::{RwLock, Semaphore};
 
+static PROBE_SEQ: AtomicU32 = AtomicU32::new(1);
 const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 #[cfg(target_os = "windows")]
@@ -871,6 +873,351 @@ async fn test_proxy_port(port: u16, target_url: Option<String>) -> Result<ProxyT
     })
 }
 
+fn percent_encode(input: &str) -> String {
+    let mut out = String::with_capacity(input.len() * 2);
+    for b in input.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(b as char);
+            }
+            _ => {
+                out.push_str(&format!("%{:02X}", b));
+            }
+        }
+    }
+    out
+}
+
+fn pick_free_local_port() -> Result<u16, String> {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .map_err(|e| format!("无法分配本地探测端口：{e}"))?;
+    let port = listener
+        .local_addr()
+        .map_err(|e| format!("无法读取本地探测端口：{e}"))?
+        .port();
+    drop(listener);
+    Ok(port)
+}
+
+#[derive(Deserialize)]
+struct ProbeTarget {
+    node_id: String,
+    tag: String,
+}
+
+#[derive(Serialize)]
+struct NodeDelayResult {
+    node_id: String,
+    ok: bool,
+    latency_ms: Option<u64>,
+    error: Option<String>,
+}
+
+/// 通过独立的临时 sing-box 实例按各节点真实协议（含 Hysteria2 / TUIC / WireGuard 等 UDP 协议）探测延迟，
+/// 不会影响当前正在运行的代理连接。
+#[tauri::command]
+async fn probe_nodes_delay(
+    config_json: String,
+    targets: Vec<ProbeTarget>,
+    probe_url: Option<String>,
+    timeout_ms: Option<u64>,
+    concurrency: Option<usize>,
+    app: AppHandle,
+) -> Result<Vec<NodeDelayResult>, String> {
+    if targets.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let binary = find_singbox_binary(&app)
+        .ok_or_else(|| format!("未检测到 {} 内核，无法执行真实协议延迟测试", singbox_filename()))?;
+    ensure_executable(&binary);
+
+    let data_dir = app
+        .path()
+        .app_data_dir()
+        .map_err(|e| format!("无法获取应用数据目录：{e}"))?;
+    std::fs::create_dir_all(&data_dir).map_err(|e| format!("无法创建应用数据目录：{e}"))?;
+
+    let api_port = pick_free_local_port()?;
+    let mut cfg: serde_json::Value = serde_json::from_str(&config_json)
+        .map_err(|e| format!("探测配置 JSON 无效：{e}"))?;
+    if !cfg.get("experimental").map(|v| v.is_object()).unwrap_or(false) {
+        cfg["experimental"] = serde_json::json!({});
+    }
+    if !cfg["experimental"].get("clash_api").map(|v| v.is_object()).unwrap_or(false) {
+        cfg["experimental"]["clash_api"] = serde_json::json!({});
+    }
+    cfg["experimental"]["clash_api"]["external_controller"] =
+        serde_json::Value::String(format!("127.0.0.1:{api_port}"));
+
+    let seq = PROBE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let temp_path = data_dir.join(format!("probe.temp.{seq}.json"));
+    let final_json = serde_json::to_string(&cfg)
+        .map_err(|e| format!("序列化探测配置失败：{e}"))?;
+    tokio::fs::write(&temp_path, final_json)
+        .await
+        .map_err(|e| format!("写入临时探测配置失败：{e}"))?;
+
+    let mut cmd = Command::new(&binary);
+    cmd.current_dir(&data_dir)
+        .args(["run", "-c"])
+        .arg(&temp_path)
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    #[cfg(target_os = "windows")]
+    cmd.creation_flags(CREATE_NO_WINDOW);
+
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => {
+            let _ = tokio::fs::remove_file(&temp_path).await;
+            return Err(format!("无法启动临时探测内核：{e}"));
+        }
+    };
+
+    let stderr_buf = Arc::new(RwLock::new(String::new()));
+    let stderr_writer = stderr_buf.clone();
+    if let Some(stderr) = child.stderr.take() {
+        tokio::spawn(async move {
+            let mut reader = BufReader::new(stderr).lines();
+            while let Ok(Some(line)) = reader.next_line().await {
+                let mut guard = stderr_writer.write().await;
+                if guard.len() < 4000 {
+                    if !guard.is_empty() {
+                        guard.push('\n');
+                    }
+                    guard.push_str(&line);
+                }
+            }
+        });
+    }
+
+    let timeout_val = timeout_ms.unwrap_or(5000).clamp(1500, 15000);
+    let max_conc = concurrency.unwrap_or(6).clamp(1, 16);
+    let test_url = probe_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| s.starts_with("https://") || s.starts_with("http://"))
+        .unwrap_or("https://cp.cloudflare.com/generate_204")
+        .to_string();
+
+    let result: Result<Vec<NodeDelayResult>, String> = async {
+        // Never route local Clash API calls through the OS system proxy
+        let api_client = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_millis(timeout_val + 2500))
+            .build()
+            .map_err(|e| format!("创建探测请求客户端失败：{e}"))?;
+
+        let version_url = format!("http://127.0.0.1:{api_port}/version");
+        let mut ready = false;
+        for _ in 0..35 {
+            if let Ok(Some(status)) = child.try_wait() {
+                tokio::time::sleep(Duration::from_millis(80)).await;
+                let detail = stderr_buf.read().await.trim().to_string();
+                if detail.is_empty() {
+                    return Err(format!("临时探测内核异常退出（状态码 {status}）"));
+                }
+                return Err(format!("临时探测内核启动失败：{detail}"));
+            }
+            if let Ok(resp) = api_client
+                .get(&version_url)
+                .timeout(Duration::from_millis(300))
+                .send()
+                .await
+            {
+                if resp.status().is_success() {
+                    ready = true;
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        if !ready {
+            let detail = stderr_buf.read().await.trim().to_string();
+            return Err(if detail.is_empty() {
+                "临时探测内核启动超时".into()
+            } else {
+                format!("临时探测内核启动超时：{detail}")
+            });
+        }
+
+        let sem = Arc::new(Semaphore::new(max_conc));
+        let url_encoded = percent_encode(&test_url);
+        let mut handles = Vec::with_capacity(targets.len());
+
+        for target in targets {
+            let client = api_client.clone();
+            let permit_sem = sem.clone();
+            let tag_encoded = percent_encode(&target.tag);
+            let endpoint = format!(
+                "http://127.0.0.1:{api_port}/proxies/{tag_encoded}/delay?timeout={timeout_val}&url={url_encoded}"
+            );
+            let node_id = target.node_id;
+
+            handles.push(tokio::spawn(async move {
+                let Ok(_permit) = permit_sem.acquire_owned().await else {
+                    return NodeDelayResult {
+                        node_id,
+                        ok: false,
+                        latency_ms: None,
+                        error: Some("并发调度已关闭".into()),
+                    };
+                };
+
+                match client.get(&endpoint).send().await {
+                    Ok(resp) if resp.status().is_success() => {
+                        match resp.json::<serde_json::Value>().await {
+                            Ok(val) => match val.get("delay").and_then(|d| d.as_u64()) {
+                                Some(ms) if ms > 0 => NodeDelayResult {
+                                    node_id,
+                                    ok: true,
+                                    latency_ms: Some(ms),
+                                    error: None,
+                                },
+                                _ => NodeDelayResult {
+                                    node_id,
+                                    ok: false,
+                                    latency_ms: None,
+                                    error: Some("未返回有效延迟".into()),
+                                },
+                            },
+                            Err(e) => NodeDelayResult {
+                                node_id,
+                                ok: false,
+                                latency_ms: None,
+                                error: Some(format!("解析探测结果失败：{e}")),
+                            },
+                        }
+                    }
+                    Ok(resp) => {
+                        let status = resp.status();
+                        let msg = resp
+                            .json::<serde_json::Value>()
+                            .await
+                            .ok()
+                            .and_then(|v| {
+                                v.get("message")
+                                    .and_then(|m| m.as_str())
+                                    .map(|s| s.to_string())
+                            })
+                            .unwrap_or_else(|| format!("HTTP {status}"));
+                        NodeDelayResult {
+                            node_id,
+                            ok: false,
+                            latency_ms: None,
+                            error: Some(msg),
+                        }
+                    }
+                    Err(e) => NodeDelayResult {
+                        node_id,
+                        ok: false,
+                        latency_ms: None,
+                        error: Some(format!("探测超时或失败：{e}")),
+                    },
+                }
+            }));
+        }
+
+        let mut results = Vec::with_capacity(handles.len());
+        for h in handles {
+            if let Ok(item) = h.await {
+                results.push(item);
+            }
+        }
+        Ok(results)
+    }
+    .await;
+
+    let _ = child.kill().await;
+    let _ = child.wait().await;
+    let _ = tokio::fs::remove_file(&temp_path).await;
+    result
+}
+
+#[derive(Serialize)]
+struct ProxySpeedResult {
+    ok: bool,
+    bytes_downloaded: u64,
+    duration_ms: u64,
+    speed_mbps: f64,
+    speed_mbs: f64,
+    latency_ms: u64,
+    target_url: String,
+}
+
+/// 通过当前已连接的本地代理端口执行真实下载测速（Mbps / MB/s），不切换节点、不重启内核。
+#[tauri::command]
+async fn test_proxy_speed(
+    port: u16,
+    target_url: Option<String>,
+    max_bytes: Option<u64>,
+    timeout_secs: Option<u64>,
+) -> Result<ProxySpeedResult, String> {
+    let url = target_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| s.starts_with("https://") || s.starts_with("http://"))
+        .unwrap_or("https://speed.cloudflare.com/__down?bytes=10000000")
+        .to_string();
+    let cap_bytes = max_bytes.unwrap_or(10_000_000).clamp(500_000, 50_000_000);
+    let limit_dur = Duration::from_secs(timeout_secs.unwrap_or(12).clamp(5, 30));
+
+    let proxy_url = format!("http://127.0.0.1:{port}");
+    let proxy = reqwest::Proxy::all(&proxy_url)
+        .map_err(|e| format!("构造本地代理地址失败：{e}"))?;
+    let client = reqwest::Client::builder()
+        .proxy(proxy)
+        .timeout(limit_dur)
+        .user_agent("RelayBox-SpeedTest/0.1")
+        .build()
+        .map_err(|e| format!("创建测速客户端失败：{e}"))?;
+
+    let started = Instant::now();
+    let mut resp = client
+        .get(&url)
+        .send()
+        .await
+        .map_err(|e| format!("通过 {proxy_url} 连接测速服务器失败：{e}"))?;
+    if !resp.status().is_success() {
+        return Err(format!("测速服务器返回异常状态：HTTP {}", resp.status()));
+    }
+    let latency_ms = started.elapsed().as_millis() as u64;
+
+    let dl_started = Instant::now();
+    let mut downloaded: u64 = 0;
+    while downloaded < cap_bytes && dl_started.elapsed() < limit_dur {
+        match tokio::time::timeout(Duration::from_secs(4), resp.chunk()).await {
+            Ok(Ok(Some(chunk))) => {
+                downloaded += chunk.len() as u64;
+            }
+            Ok(Ok(None)) => break,
+            Ok(Err(_)) => break,
+            Err(_) => break,
+        }
+    }
+
+    if downloaded == 0 {
+        return Err("未能下载到测速数据，请检查当前链路是否畅通".into());
+    }
+
+    let duration_ms = dl_started.elapsed().as_millis().max(1) as u64;
+    let secs = (duration_ms as f64) / 1000.0;
+    let raw_mbs = (downloaded as f64) / (1024.0 * 1024.0) / secs;
+    let raw_mbps = ((downloaded as f64) * 8.0) / 1_000_000.0 / secs;
+
+    Ok(ProxySpeedResult {
+        ok: true,
+        bytes_downloaded: downloaded,
+        duration_ms,
+        speed_mbps: (raw_mbps * 100.0).round() / 100.0,
+        speed_mbs: (raw_mbs * 100.0).round() / 100.0,
+        latency_ms,
+        target_url: url,
+    })
+}
+
 fn kill_pid_sync(pid: u32) {
     if pid == 0 {
         return;
@@ -962,6 +1309,8 @@ fn main() {
             get_core_status,
             get_core_logs,
             test_proxy_port,
+            test_proxy_speed,
+            probe_nodes_delay,
             apply_chain_config,
             disconnect_core,
             probe_node_tcp,

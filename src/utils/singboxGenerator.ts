@@ -689,6 +689,109 @@ export function generateSingboxConfig(
   return JSON.stringify(config, null, 2);
 }
 
+export interface ProbeConfigResult {
+  configJson: string;
+  targets: Array<{ nodeId: string; tag: string }>;
+  skipped: Array<{ nodeId: string; error: string }>;
+}
+
+function validateNodeForProbe(node: ProxyNode): string | null {
+  const host = (node.server || '').trim();
+  const hasPortRange = Boolean(node.serverPorts && node.serverPorts.length > 0);
+  if (!host || ((!node.port || node.port <= 0 || node.port > 65535) && !hasPortRange)) {
+    return '节点地址或端口无效';
+  }
+  switch (node.protocol) {
+    case 'vless':
+      if (!node.uuidOrKey) return 'VLESS 节点缺少 UUID';
+      if (node.encryption === 'reality' && !node.publicKey) {
+        return 'Reality 节点缺少 publicKey';
+      }
+      return null;
+    case 'vmess':
+      if (!node.uuidOrKey) return 'VMess 节点缺少 UUID';
+      return null;
+    case 'trojan':
+      if (!node.uuidOrKey) return 'Trojan 节点缺少密码';
+      return null;
+    case 'shadowsocks':
+      if (!node.uuidOrKey) return 'Shadowsocks 节点缺少密码';
+      return null;
+    case 'hysteria2':
+      if (!node.uuidOrKey) return 'Hysteria2 节点缺少密码';
+      return null;
+    case 'tuic':
+      if (!node.uuidOrKey) return 'TUIC 节点缺少 UUID';
+      return null;
+    case 'wireguard':
+      if (!node.uuidOrKey || !node.publicKey) {
+        return 'WireGuard 节点缺少密钥';
+      }
+      return null;
+    default:
+      return null;
+  }
+}
+
+/**
+ * Generates an isolated sing-box config for protocol-level delay probing via Clash API.
+ * Uses pure ASCII tags (p0, p1, ...), no inbounds, and no cache_file so it never conflicts
+ * with the user's running proxy instance.
+ */
+export function generateProbeSingboxConfig(nodes: ProxyNode[]): ProbeConfigResult {
+  const outbounds: Array<Record<string, unknown>> = [];
+  const targets: Array<{ nodeId: string; tag: string }> = [];
+  const skipped: Array<{ nodeId: string; error: string }> = [];
+
+  nodes.forEach((node) => {
+    const err = validateNodeForProbe(node);
+    if (err) {
+      skipped.push({ nodeId: node.id, error: err });
+      return;
+    }
+    const tag = `p${targets.length}`;
+    outbounds.push(buildNodeOutbound(node, undefined, false, false, tag, 5000));
+    targets.push({ nodeId: node.id, tag });
+  });
+
+  outbounds.push({ type: 'direct', tag: 'direct' });
+
+  const config = {
+    log: {
+      level: 'error',
+    },
+    dns: {
+      servers: [
+        {
+          tag: 'dns-local',
+          address: 'local',
+          detour: 'direct',
+        },
+      ],
+      final: 'dns-local',
+      strategy: 'prefer_ipv4',
+    },
+    inbounds: [],
+    outbounds,
+    route: {
+      final: 'direct',
+      auto_detect_interface: true,
+    },
+    experimental: {
+      clash_api: {
+        external_controller: '127.0.0.1:0',
+        secret: '',
+      },
+    },
+  };
+
+  return {
+    configJson: JSON.stringify(config),
+    targets,
+    skipped,
+  };
+}
+
 export function generateRustTemplates(
   activeChain: ProxyChain,
   settings: ClientSettings,

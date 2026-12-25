@@ -720,15 +720,22 @@ export function NodesPage({
             </select>
           </div>
 
-          <button
-            type="button"
-            onClick={onProbeAll}
-            disabled={probingAll}
-            className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-medium rounded-lg border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-60 whitespace-nowrap"
-          >
-            <Gauge className={`w-3.5 h-3.5 ${probingAll ? 'animate-spin' : ''}`} />
-            <span>{probingAll ? '并发探测中...' : '批量测速'}</span>
-          </button>
+          <div className="inline-flex items-center gap-1.5">
+            <button
+              type="button"
+              onClick={onProbeAll}
+              disabled={probingAll}
+              className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-medium rounded-lg border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-60 whitespace-nowrap"
+            >
+              <Gauge className={`w-3.5 h-3.5 ${probingAll ? 'animate-spin' : ''}`} />
+              <span>{probingAll ? '延迟测试中...' : '批量延迟测试'}</span>
+            </button>
+            <HelpTip
+              align="right"
+              side="bottom"
+              text="通过独立临时 sing-box 内核按各节点真实协议（含 Hysteria2 / TUIC / WireGuard 等 UDP 协议）并发测试延迟，不会中断当前连接。"
+            />
+          </div>
         </div>
 
         <div className="overflow-x-auto">
@@ -820,7 +827,7 @@ export function NodesPage({
                         }`}
                       >
                         {node.status === 'probing'
-                          ? '测速中...'
+                          ? '测试中...'
                           : unprobed
                             ? '待实测'
                             : node.simulatedFault
@@ -833,7 +840,7 @@ export function NodesPage({
                             type="button"
                             onClick={() => onProbeNode(node.id)}
                             disabled={node.status === 'probing'}
-                            title="TCP 测速"
+                            title="协议延迟测试"
                             className="p-1.5 rounded text-slate-500 hover:text-blue-600 dark:hover:text-blue-400 disabled:opacity-50"
                           >
                             <Gauge className={`w-3.5 h-3.5 ${node.status === 'probing' ? 'animate-spin' : ''}`} />

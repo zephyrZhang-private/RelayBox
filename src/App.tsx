@@ -15,11 +15,11 @@ import {
 import { nowTimeStr } from './utils/format';
 import { isDemoChain, isDemoNode, isDemoSubscription } from './utils/demoDetect';
 import { pruneAndAutoPopulatePool, resolveRelayPool } from './utils/relayPool';
-import { generateSingboxConfig } from './utils/singboxGenerator';
+import { generateProbeSingboxConfig, generateSingboxConfig } from './utils/singboxGenerator';
 import { parseSubscriptionPayload } from './utils/parser';
 import { fetchSubscriptionWithHeaders } from './utils/subscriptionFetch';
 import { Sidebar } from './components/Sidebar';
-import { OverviewPage } from './components/OverviewPage';
+import { ActiveChainSpeedResult, OverviewPage } from './components/OverviewPage';
 import { ChainBuilderPage } from './components/ChainBuilderPage';
 import { NodesPage } from './components/NodesPage';
 import { RelayPoolPage } from './components/RelayPoolPage';
@@ -272,6 +272,7 @@ export default function App() {
   const [relayPool, setRelayPool] = useState<RelayPoolConfig>(initial.relayPool);
   const [screeningPool, setScreeningPool] = useState(false);
   const [testingActiveChain, setTestingActiveChain] = useState(false);
+  const [speedTestingChain, setSpeedTestingChain] = useState(false);
   const [activeChainTestResult, setActiveChainTestResult] = useState<{
     ok: boolean;
     latencyMs: number;
@@ -279,6 +280,8 @@ export default function App() {
     testedAt: string;
     message?: string;
   } | null>(null);
+  const [activeChainSpeedResult, setActiveChainSpeedResult] =
+    useState<ActiveChainSpeedResult | null>(null);
   const [logs, setLogs] = useState<LogEntry[]>(initial.logs);
   const [toast, setToast] = useState<string | null>(null);
   const toastTimerRef = useRef<number | null>(null);
@@ -527,6 +530,7 @@ export default function App() {
         }
         setConnected(false);
         setActiveChainTestResult(null);
+        setActiveChainSpeedResult(null);
         pushLog('info', 'core::singbox', '已断开代理连接并恢复系统代理设置');
         notify('已断开连接，已恢复系统代理');
       } catch (err) {
@@ -677,12 +681,147 @@ export default function App() {
   const isUdpOnlyProtocol = (protocol: ProxyNode['protocol']) =>
     protocol === 'hysteria2' || protocol === 'tuic' || protocol === 'wireguard';
 
+  const isUnknownTauriCommand = (err: unknown) => {
+    const msg = err instanceof Error ? err.message : String(err);
+    return /unknown command|not found|command .* not/i.test(msg);
+  };
+
+  interface DelayProbeOutcome {
+    node_id: string;
+    ok: boolean;
+    latency_ms: number | null;
+    error: string | null;
+  }
+
+  const runProtocolDelayProbe = useCallback(
+    async (
+      targetNodes: ProxyNode[],
+      timeoutMs: number,
+      concurrency: number,
+    ): Promise<{
+      results: Map<string, DelayProbeOutcome>;
+      usedFallback: boolean;
+      fallbackSkippedUdp: number;
+      fatalError?: string;
+    }> => {
+      const results = new Map<string, DelayProbeOutcome>();
+      const invoke = getTauriInvoke();
+      if (!invoke || targetNodes.length === 0) {
+        return { results, usedFallback: false, fallbackSkippedUdp: 0 };
+      }
+
+      const probeCfg = generateProbeSingboxConfig(targetNodes);
+      probeCfg.skipped.forEach((s) => {
+        results.set(s.nodeId, {
+          node_id: s.nodeId,
+          ok: false,
+          latency_ms: null,
+          error: s.error,
+        });
+      });
+
+      if (probeCfg.targets.length === 0) {
+        return { results, usedFallback: false, fallbackSkippedUdp: 0 };
+      }
+
+      try {
+        const res = await invoke<DelayProbeOutcome[]>('probe_nodes_delay', {
+          configJson: probeCfg.configJson,
+          targets: probeCfg.targets.map((t) => ({ node_id: t.nodeId, tag: t.tag })),
+          probeUrl: settings.probeUrl,
+          timeoutMs,
+          concurrency,
+        });
+        res.forEach((item) => {
+          results.set(item.node_id, item);
+        });
+        return { results, usedFallback: false, fallbackSkippedUdp: 0 };
+      } catch (err) {
+        if (!isUnknownTauriCommand(err)) {
+          return {
+            results,
+            usedFallback: false,
+            fallbackSkippedUdp: 0,
+            fatalError: err instanceof Error ? err.message : String(err),
+          };
+        }
+
+        // Graceful fallback when running an older desktop binary before rebuilding
+        const tcpTargets = targetNodes.filter((n) => !isUdpOnlyProtocol(n.protocol));
+        const fallbackSkippedUdp = targetNodes.length - tcpTargets.length;
+        let cursor = 0;
+        const worker = async () => {
+          while (cursor < tcpTargets.length) {
+            const node = tcpTargets[cursor++];
+            try {
+              const rtt = await invoke<number>('probe_node_tcp', {
+                server: node.server,
+                port: node.port,
+                timeoutMs: Math.min(timeoutMs, 3500),
+              });
+              results.set(node.id, {
+                node_id: node.id,
+                ok: true,
+                latency_ms: rtt,
+                error: null,
+              });
+            } catch (e) {
+              results.set(node.id, {
+                node_id: node.id,
+                ok: false,
+                latency_ms: null,
+                error: e instanceof Error ? e.message : String(e),
+              });
+            }
+          }
+        };
+        await Promise.all(
+          Array.from({ length: Math.min(concurrency, tcpTargets.length) }, () => worker()),
+        );
+        return { results, usedFallback: true, fallbackSkippedUdp };
+      }
+    },
+    [settings.probeUrl],
+  );
+
   const handleProbeNode = useCallback(
     async (nodeId: string) => {
       const target = nodesRef.current.find((n) => n.id === nodeId);
       if (!target) return;
 
-      if (isUdpOnlyProtocol(target.protocol)) {
+      const invoke = getTauriInvoke();
+      if (!invoke) {
+        pushLog(
+          'info',
+          'chain::probe',
+          `节点「${target.name}」需在桌面端通过 sing-box 内核实测延迟`,
+          `${target.server}:${target.port}`,
+        );
+        notify('网页版无法直接探测真实节点延迟，请在桌面端进行延迟测试');
+        return;
+      }
+
+      setNodes((prev) =>
+        prev.map((n) => (n.id === nodeId ? { ...n, status: 'probing' as const } : n)),
+      );
+
+      const { results, usedFallback, fallbackSkippedUdp, fatalError } =
+        await runProtocolDelayProbe([target], 5000, 1);
+
+      if (fatalError) {
+        setNodes((prev) =>
+          prev.map((n) =>
+            n.id === nodeId
+              ? { ...n, status: n.simulatedFault ? ('offline' as const) : ('online' as const) }
+              : n,
+          ),
+        );
+        pushLog('warn', 'chain::probe', `节点「${target.name}」协议延迟测试失败`, fatalError);
+        notify(`延迟测试失败：${fatalError.slice(0, 60)}`);
+        return;
+      }
+
+      if (usedFallback && fallbackSkippedUdp > 0) {
         setNodes((prev) =>
           prev.map((n) =>
             n.id === nodeId
@@ -694,45 +833,20 @@ export default function App() {
               : n,
           ),
         );
-        pushLog(
-          'info',
-          'chain::probe',
-          `节点「${target.name}」为 UDP/QUIC 协议，跳过 TCP 端口测速（避免误判离线）`,
-          `${target.server}:${target.port}`,
-        );
-        notify(`${target.name} 为 UDP 协议，已跳过 TCP 测速并保留可用状态`);
+        notify('当前桌面端版本较旧，需重新打包以启用 UDP 协议真实延迟测试');
         return;
       }
 
-      const invoke = getTauriInvoke();
-      if (!invoke) {
-        pushLog(
-          'info',
-          'chain::probe',
-          `节点「${target.name}」需在桌面端或 sing-box 内核中实测延迟`,
-          `${target.server}:${target.port}`,
-        );
-        notify('网页版无法直接探测真实节点延迟，请在桌面端中点击测速');
-        return;
-      }
-
-      setNodes((prev) =>
-        prev.map((n) => (n.id === nodeId ? { ...n, status: 'probing' as const } : n)),
-      );
-
-      try {
-        const rtt = await invoke<number>('probe_node_tcp', {
-          server: target.server,
-          port: target.port,
-          timeoutMs: 3500,
-        });
+      const item = results.get(nodeId);
+      if (item && item.ok && item.latency_ms !== null) {
+        const rtt = item.latency_ms;
         setNodes((prev) =>
           prev.map((n) =>
             n.id === nodeId
               ? {
                   ...n,
                   latencyMs: rtt,
-                  status: rtt > 250 ? ('degraded' as const) : ('online' as const),
+                  status: rtt > 800 ? ('degraded' as const) : ('online' as const),
                   lossPercent: 0,
                   consecutiveFailures: 0,
                   simulatedFault: false,
@@ -744,12 +858,12 @@ export default function App() {
         pushLog(
           'info',
           'chain::probe',
-          `节点「${target.name}」TCP 延迟 ${rtt} ms`,
+          `节点「${target.name}」${usedFallback ? 'TCP' : target.protocol.toUpperCase()} 延迟 ${rtt} ms`,
           `${target.server}:${target.port}`,
         );
         notify(`${target.name}：${rtt} ms`);
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : String(err);
+      } else {
+        const msg = item?.error || '连接超时或不可达';
         setNodes((prev) =>
           prev.map((n) =>
             n.id === nodeId
@@ -767,24 +881,24 @@ export default function App() {
         pushLog(
           'warn',
           'chain::probe',
-          `节点「${target.name}」测速不可达`,
+          `节点「${target.name}」延迟测试不可达`,
           `${target.server}:${target.port} · ${msg}`,
         );
-        notify(`${target.name} 不可达：${msg}`);
+        notify(`${target.name} 不可达：${msg.slice(0, 50)}`);
       }
     },
-    [pushLog, notify],
+    [pushLog, notify, runProtocolDelayProbe],
   );
 
   const handleTestActiveChain = useCallback(async () => {
     if (testingActiveChain) return;
     if (!connected) {
-      notify('请先点击右上角「连接」后再测试当前链路');
+      notify('请先点击右上角「连接」后再测试当前链路延迟');
       return;
     }
     const invoke = getTauriInvoke();
     if (!invoke) {
-      notify('网页预览模式无法测速，请在桌面端连接后测试当前链路');
+      notify('网页预览模式无法测试延迟，请在桌面端连接后测试');
       return;
     }
 
@@ -809,7 +923,7 @@ export default function App() {
       pushLog(
         res.ok ? 'info' : 'warn',
         'chain::test',
-        `当前链路端到端测速：${res.latency_ms} ms（HTTP ${res.status_code ?? '-'}）`,
+        `当前链路延迟测试：${res.latency_ms} ms（HTTP ${res.status_code ?? '-'}）`,
         res.target_url,
       );
       notify(`当前链路延迟：${res.latency_ms} ms`);
@@ -822,12 +936,85 @@ export default function App() {
         testedAt: nowTimeStr(),
         message: msg,
       });
-      pushLog('warn', 'chain::test', '当前链路端到端测速失败', msg);
-      notify(`测速失败：${msg.slice(0, 60)}`);
+      pushLog('warn', 'chain::test', '当前链路延迟测试失败', msg);
+      notify(`延迟测试失败：${msg.slice(0, 60)}`);
     } finally {
       setTestingActiveChain(false);
     }
   }, [connected, testingActiveChain, settings.mixedPort, settings.probeUrl, pushLog, notify]);
+
+  const handleSpeedTestActiveChain = useCallback(async () => {
+    if (speedTestingChain) return;
+    if (!connected) {
+      notify('请先点击右上角「连接」后再测速');
+      return;
+    }
+    const invoke = getTauriInvoke();
+    if (!invoke) {
+      notify('网页预览模式无法测速，请在桌面端连接后测试');
+      return;
+    }
+
+    setSpeedTestingChain(true);
+    try {
+      const res = await invoke<{
+        ok: boolean;
+        bytes_downloaded: number;
+        duration_ms: number;
+        speed_mbps: number;
+        speed_mbs: number;
+        latency_ms: number;
+        target_url: string;
+      }>('test_proxy_speed', {
+        port: settings.mixedPort,
+      });
+      const testedAt = nowTimeStr();
+      setActiveChainSpeedResult({
+        ok: res.ok,
+        speedMbps: res.speed_mbps,
+        speedMBs: res.speed_mbs,
+        bytesDownloaded: res.bytes_downloaded,
+        durationMs: res.duration_ms,
+        latencyMs: res.latency_ms,
+        testedAt,
+      });
+      setActiveChainTestResult((prev) =>
+        prev ?? {
+          ok: true,
+          latencyMs: res.latency_ms,
+          statusCode: 200,
+          testedAt,
+        },
+      );
+      pushLog(
+        'info',
+        'chain::speed',
+        `当前链路下载测速：${res.speed_mbps.toFixed(2)} Mbps（${res.speed_mbs.toFixed(2)} MB/s）`,
+        `${(res.bytes_downloaded / (1024 * 1024)).toFixed(2)} MB / ${(res.duration_ms / 1000).toFixed(2)}s · TTFB ${res.latency_ms} ms`,
+      );
+      notify(`下载速度：${res.speed_mbps.toFixed(1)} Mbps（${res.speed_mbs.toFixed(2)} MB/s）`);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      const isOldBinary = isUnknownTauriCommand(err);
+      const friendly = isOldBinary
+        ? '当前桌面端版本较旧，请重新打包更新以启用真实下载测速'
+        : msg;
+      setActiveChainSpeedResult({
+        ok: false,
+        speedMbps: 0,
+        speedMBs: 0,
+        bytesDownloaded: 0,
+        durationMs: 0,
+        latencyMs: 0,
+        testedAt: nowTimeStr(),
+        message: friendly,
+      });
+      pushLog('warn', 'chain::speed', '当前链路下载测速失败', friendly);
+      notify(`测速失败：${friendly.slice(0, 60)}`);
+    } finally {
+      setSpeedTestingChain(false);
+    }
+  }, [connected, speedTestingChain, settings.mixedPort, pushLog, notify]);
 
   const handleProbeAll = useCallback(async () => {
     const snapshot = nodesRef.current;
@@ -839,82 +1026,84 @@ export default function App() {
     const invoke = getTauriInvoke();
     if (!invoke) {
       setProbingAll(false);
-      notify('网页版无法直接探测真实节点延迟，请在桌面端中点击测速');
+      notify('网页版无法直接探测真实节点延迟，请在桌面端进行批量延迟测试');
       return;
     }
 
-    const tcpTargets = snapshot.filter((n) => !isUdpOnlyProtocol(n.protocol));
-    const skippedUdpCount = snapshot.length - tcpTargets.length;
     setProbingAll(true);
-    setNodes((prev) =>
-      prev.map((n) =>
-        isUdpOnlyProtocol(n.protocol) ? n : { ...n, status: 'probing' as const },
-      ),
-    );
+    setNodes((prev) => prev.map((n) => ({ ...n, status: 'probing' as const })));
 
     const concurrency = Math.max(1, Math.min(12, settings.probeConcurrency || 6));
-    let okCount = 0;
-    let failCount = 0;
-    const latestResults = new Map<string, Partial<ProxyNode>>();
-    let cursor = 0;
+    try {
+      const { results, usedFallback, fallbackSkippedUdp, fatalError } =
+        await runProtocolDelayProbe(snapshot, 5000, concurrency);
 
-    const worker = async () => {
-      while (cursor < tcpTargets.length) {
-        const idx = cursor++;
-        const node = tcpTargets[idx];
-        try {
-          const rtt = await invoke<number>('probe_node_tcp', {
-            server: node.server,
-            port: node.port,
-            timeoutMs: 3500,
+      if (fatalError) {
+        setNodes((prev) =>
+          prev.map((n) =>
+            n.status === 'probing'
+              ? { ...n, status: n.simulatedFault ? ('offline' as const) : ('online' as const) }
+              : n,
+          ),
+        );
+        pushLog('error', 'chain::probe', '批量协议延迟测试启动失败', fatalError);
+        notify(`批量延迟测试失败：${fatalError.slice(0, 60)}`);
+        return;
+      }
+
+      let okCount = 0;
+      let failCount = 0;
+      const latestResults = new Map<string, Partial<ProxyNode>>();
+      const checkedAt = nowTimeStr();
+
+      snapshot.forEach((node) => {
+        const item = results.get(node.id);
+        if (!item) {
+          // Skipped UDP only when falling back to an older desktop binary
+          latestResults.set(node.id, {
+            status: node.simulatedFault ? 'offline' : 'online',
           });
+          return;
+        }
+        if (item.ok && item.latency_ms !== null) {
           okCount += 1;
-          const patch: Partial<ProxyNode> = {
-            latencyMs: rtt,
-            status: rtt > 250 ? 'degraded' : 'online',
+          latestResults.set(node.id, {
+            latencyMs: item.latency_ms,
+            status: item.latency_ms > (usedFallback ? 250 : 800) ? 'degraded' : 'online',
             lossPercent: 0,
             consecutiveFailures: 0,
             simulatedFault: false,
-            lastCheckedAt: nowTimeStr(),
-          };
-          latestResults.set(node.id, patch);
-          setNodes((prev) =>
-            prev.map((n) => (n.id === node.id ? { ...n, ...patch } : n)),
-          );
-        } catch {
+            lastCheckedAt: checkedAt,
+          });
+        } else {
           failCount += 1;
-          const patch: Partial<ProxyNode> = {
+          latestResults.set(node.id, {
             latencyMs: null,
             status: 'offline',
             lossPercent: 100,
             consecutiveFailures: (node.consecutiveFailures || 0) + 1,
-            lastCheckedAt: nowTimeStr(),
-          };
-          latestResults.set(node.id, patch);
-          setNodes((prev) =>
-            prev.map((n) => (n.id === node.id ? { ...n, ...patch } : n)),
-          );
+            lastCheckedAt: checkedAt,
+          });
         }
-      }
-    };
+      });
 
-    try {
-      await Promise.all(
-        Array.from({ length: Math.min(concurrency, tcpTargets.length) }, () => worker()),
-      );
       const mergedNodes = snapshot.map((n) => ({ ...n, ...(latestResults.get(n.id) || {}) }));
+      setNodes(mergedNodes);
       triggerFailoverCheck(mergedNodes);
-      const udpNote = skippedUdpCount > 0 ? `，跳过 ${skippedUdpCount} 个 UDP 节点` : '';
+
+      const fallbackNote = usedFallback
+        ? `（旧版桌面端回退 TCP${fallbackSkippedUdp > 0 ? `，跳过 ${fallbackSkippedUdp} 个 UDP 节点` : ''}）`
+        : '';
       pushLog(
         'info',
         'chain::probe',
-        `批量 TCP 测速完成：${okCount} 个可用，${failCount} 个超时${udpNote}`,
+        `批量延迟测试完成：${okCount} 个可用，${failCount} 个不可用${fallbackNote}`,
       );
-      notify(`测速完成：${okCount} 个可用，${failCount} 个超时${udpNote}`);
+      notify(`延迟测试完成：${okCount} 个可用，${failCount} 个不可用${fallbackNote}`);
     } finally {
       setProbingAll(false);
     }
-  }, [notify, pushLog, settings.probeConcurrency, triggerFailoverCheck]);
+  }, [notify, pushLog, settings.probeConcurrency, runProtocolDelayProbe, triggerFailoverCheck]);
 
   const handleScreenPool = useCallback(
     async (silent = false) => {
@@ -937,55 +1126,53 @@ export default function App() {
         if (!silent) notify('跳板池暂无已选节点，请先勾选前置或落地候选');
         return;
       }
-      const targets = allSelected.filter((n) => !isUdpOnlyProtocol(n.protocol));
-      const skippedUdpCount = allSelected.length - targets.length;
 
       screeningPoolRef.current = true;
       setScreeningPool(true);
 
-      const concurrency = Math.max(1, Math.min(6, poolSnapshot.probeConcurrency || 3));
-      let cursor = 0;
-      let okCount = 0;
-      let failCount = 0;
-      const patches = new Map<string, Partial<ProxyNode>>();
+      const concurrency = Math.max(1, Math.min(8, poolSnapshot.probeConcurrency || 3));
+      try {
+        const { results, usedFallback, fallbackSkippedUdp, fatalError } =
+          await runProtocolDelayProbe(allSelected, 4500, concurrency);
 
-      const worker = async () => {
-        while (cursor < targets.length) {
-          const idx = cursor++;
-          const node = targets[idx];
-          try {
-            const rtt = await invoke<number>('probe_node_tcp', {
-              server: node.server,
-              port: node.port,
-              timeoutMs: 3000,
-            });
+        if (fatalError) {
+          if (!silent) {
+            pushLog('warn', 'pool::screen', '跳板池协议延迟筛选失败', fatalError);
+            notify(`筛选失败：${fatalError.slice(0, 60)}`);
+          }
+          return;
+        }
+
+        const screenedAt = nowTimeStr();
+        let okCount = 0;
+        let failCount = 0;
+        const patches = new Map<string, Partial<ProxyNode>>();
+
+        allSelected.forEach((node) => {
+          const item = results.get(node.id);
+          if (!item) return;
+          if (item.ok && item.latency_ms !== null) {
             okCount += 1;
             patches.set(node.id, {
-              latencyMs: rtt,
-              status: rtt > 250 ? 'degraded' : 'online',
+              latencyMs: item.latency_ms,
+              status: item.latency_ms > (usedFallback ? 250 : 800) ? 'degraded' : 'online',
               lossPercent: 0,
               consecutiveFailures: 0,
               simulatedFault: false,
-              lastCheckedAt: nowTimeStr(),
+              lastCheckedAt: screenedAt,
             });
-          } catch {
+          } else {
             failCount += 1;
             patches.set(node.id, {
               latencyMs: null,
               status: 'offline',
               lossPercent: 100,
               consecutiveFailures: (node.consecutiveFailures || 0) + 1,
-              lastCheckedAt: nowTimeStr(),
+              lastCheckedAt: screenedAt,
             });
           }
-        }
-      };
+        });
 
-      try {
-        await Promise.all(
-          Array.from({ length: Math.min(concurrency, targets.length) }, () => worker()),
-        );
-        const screenedAt = nowTimeStr();
         const updatedNodes = nodesRef.current.map((n) => {
           const patch = patches.get(n.id);
           return patch ? { ...n, ...patch } : n;
@@ -1010,20 +1197,23 @@ export default function App() {
         }
 
         if (!silent) {
-          const udpNote = skippedUdpCount > 0 ? `，保留 ${skippedUdpCount} 个 UDP 节点` : '';
+          const fallbackNote =
+            usedFallback && fallbackSkippedUdp > 0
+              ? `（旧版桌面端暂保留 ${fallbackSkippedUdp} 个 UDP 节点）`
+              : '';
           pushLog(
             'info',
             'pool::screen',
-            `跳板池筛选完成：${okCount} 个可用，${failCount} 个不可用${udpNote}`,
+            `跳板池延迟筛选完成：${okCount} 个可用，${failCount} 个不可用${fallbackNote}`,
           );
-          notify(`跳板池筛选完成：${okCount} 个可用，${failCount} 个不可用${udpNote}`);
+          notify(`跳板池延迟筛选完成：${okCount} 个可用，${failCount} 个不可用${fallbackNote}`);
         }
       } finally {
         screeningPoolRef.current = false;
         setScreeningPool(false);
       }
     },
-    [notify, pushLog, chains, activeChainId, connected, reapplyIfConnected],
+    [notify, pushLog, chains, activeChainId, connected, reapplyIfConnected, runProtocolDelayProbe],
   );
 
   const screenPoolRef = useRef(handleScreenPool);
@@ -1507,13 +1697,17 @@ export default function App() {
               onSelectChain={(id) => {
                 setActiveChainId(id);
                 setActiveChainTestResult(null);
+                setActiveChainSpeedResult(null);
               }}
               nodes={nodes}
               settings={settings}
               connected={connected}
               testingChain={testingActiveChain}
+              speedTestingChain={speedTestingChain}
               chainTestResult={activeChainTestResult}
+              chainSpeedResult={activeChainSpeedResult}
               onTestActiveChain={() => void handleTestActiveChain()}
+              onSpeedTestActiveChain={() => void handleSpeedTestActiveChain()}
               onManualSwitchHopBackup={handleManualSwitchHopBackup}
               onNavigateConfig={() => setSection('config')}
               onNavigateBuilder={() => setSection('chains')}
