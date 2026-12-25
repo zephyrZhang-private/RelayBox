@@ -72,6 +72,7 @@ export function NodesPage({
   onDeleteNode,
 }: NodesPageProps) {
   const [search, setSearch] = useState('');
+  const [sourceFilter, setSourceFilter] = useState<'all' | 'custom' | 'subscription'>('all');
   const [protocolFilter, setProtocolFilter] = useState<'all' | ProtocolType>('all');
   const [statusFilter, setStatusFilter] = useState<'all' | 'online' | 'degraded' | 'offline'>('all');
   const [sortBy, setSortBy] = useState<'latency' | 'name'>('name');
@@ -119,9 +120,21 @@ export function NodesPage({
   const [manualAllowInsecure, setManualAllowInsecure] = useState(false);
   const [manualRegion, setManualRegion] = useState('香港');
 
+  const customNodesCount = useMemo(
+    () => nodes.filter((n) => !n.subscriptionId).length,
+    [nodes],
+  );
+  const subNodesCount = nodes.length - customNodesCount;
+  const subNameMap = useMemo(
+    () => new Map(subscriptions.map((s) => [s.id, s.name])),
+    [subscriptions],
+  );
+
   const filteredNodes = useMemo(() => {
     const q = search.trim().toLowerCase();
     const list = nodes.filter((n) => {
+      if (sourceFilter === 'custom' && n.subscriptionId) return false;
+      if (sourceFilter === 'subscription' && !n.subscriptionId) return false;
       if (protocolFilter !== 'all' && n.protocol !== protocolFilter) return false;
       if (statusFilter !== 'all' && n.status !== statusFilter) return false;
       if (
@@ -141,7 +154,7 @@ export function NodesPage({
       const lb = b.latencyMs ?? 99999;
       return la - lb;
     });
-  }, [nodes, search, protocolFilter, statusFilter, sortBy]);
+  }, [nodes, search, sourceFilter, protocolFilter, statusFilter, sortBy]);
 
   const handleBackupFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
@@ -631,6 +644,34 @@ export function NodesPage({
       {/* Node Inventory Table */}
       <section className="rounded-xl bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 p-5 space-y-4">
         <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="inline-flex items-center gap-1 p-1 rounded-lg bg-slate-100 dark:bg-white/[0.05]">
+            {(
+              [
+                { id: 'all', label: `全部节点 (${nodes.length})` },
+                { id: 'custom', label: `自定义节点 · 落地 (${customNodesCount})` },
+                { id: 'subscription', label: `订阅节点 · 跳板 (${subNodesCount})` },
+              ] as const
+            ).map((tab) => (
+              <button
+                key={tab.id}
+                type="button"
+                onClick={() => setSourceFilter(tab.id)}
+                className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
+                  sourceFilter === tab.id
+                    ? 'bg-white text-slate-900 shadow-xs dark:bg-[#171E2C] dark:text-slate-100'
+                    : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
+                }`}
+              >
+                {tab.label}
+              </button>
+            ))}
+          </div>
+          <span className="text-[11px] text-slate-500 dark:text-slate-400">
+            建议：订阅节点做前置跳板池，自定义 VPS 做落地出口
+          </span>
+        </div>
+
+        <div className="flex flex-wrap items-center justify-between gap-3">
           <div className="flex flex-wrap items-center gap-2.5 flex-1 min-w-[260px]">
             <div className="relative flex-1 max-w-xs">
               <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
@@ -720,8 +761,22 @@ export function NodesPage({
                         <div className="font-medium text-slate-900 dark:text-slate-100 whitespace-nowrap">
                           {node.name}
                         </div>
-                        <div className="text-[11px] text-slate-500 dark:text-slate-400 whitespace-nowrap">
-                          {node.region} · {ENCRYPTION_LABELS[node.encryption]}
+                        <div className="text-[11px] text-slate-500 dark:text-slate-400 whitespace-nowrap flex items-center gap-1.5">
+                          <span
+                            className={
+                              node.subscriptionId
+                                ? 'text-slate-500 dark:text-slate-400'
+                                : 'text-blue-600 dark:text-blue-400 font-medium'
+                            }
+                          >
+                            {node.subscriptionId
+                              ? `订阅 · ${subNameMap.get(node.subscriptionId) || '机场'}`
+                              : '自定义'}
+                          </span>
+                          <span>·</span>
+                          <span>
+                            {node.region} · {ENCRYPTION_LABELS[node.encryption]}
+                          </span>
                         </div>
                       </td>
                       <td className="py-2.5 pr-4 whitespace-nowrap">

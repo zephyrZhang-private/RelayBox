@@ -22,6 +22,8 @@ function buildNodeOutbound(
   if (connectTimeoutMs && connectTimeoutMs > 0) {
     const clampedMs = Math.max(1000, Math.min(5000, Math.round(connectTimeoutMs)));
     base.connect_timeout = `${clampedMs}ms`;
+  } else {
+    base.connect_timeout = '5s';
   }
 
   switch (node.protocol) {
@@ -464,15 +466,102 @@ export function generateSingboxConfig(
       ? [{ domain: proxyServerDomains, server: 'dns-direct' }]
       : [];
 
+  // Guarantee built-in CN + private direct bypass rules whenever routingMode is 'bypass-cn',
+  // even if the user previously deleted the default CN rule rows.
+  if (routingMode === 'bypass-cn') {
+    const hasPrivateIp = singboxRules.some((r) => r.ip_is_private === true);
+    const hasLocalSuffix = singboxRules.some(
+      (r) => Array.isArray(r.domain_suffix) && r.domain_suffix.includes('local'),
+    );
+    const hasCnSuffix = singboxRules.some(
+      (r) =>
+        (r.domain_suffix === 'cn' ||
+          (Array.isArray(r.domain_suffix) && r.domain_suffix.includes('cn'))) &&
+        r.outbound === 'direct',
+    );
+    const hasGeositeCn = singboxRules.some(
+      (r) =>
+        r.rule_set === 'geosite-cn' ||
+        (Array.isArray(r.rule_set) && r.rule_set.includes('geosite-cn')),
+    );
+    const hasGeoipCn = singboxRules.some(
+      (r) =>
+        r.rule_set === 'geoip-cn' ||
+        (Array.isArray(r.rule_set) && r.rule_set.includes('geoip-cn')),
+    );
+    if (!hasLocalSuffix || !hasCnSuffix) {
+      singboxRules.unshift({
+        domain_suffix: ['cn', 'local', 'localhost', 'lan'],
+        outbound: 'direct',
+      });
+    }
+    if (!hasPrivateIp) {
+      singboxRules.unshift({ ip_is_private: true, outbound: 'direct' });
+    }
+    if (!hasGeositeCn) {
+      singboxRules.push({
+        rule_set: registerRuleSet('geosite', 'cn'),
+        outbound: 'direct',
+      });
+    }
+    if (!hasGeoipCn) {
+      singboxRules.push({
+        rule_set: registerRuleSet('geoip', 'cn'),
+        outbound: 'direct',
+      });
+    }
+  }
+
   const routeFinal = routingMode === 'selected' ? 'direct' : activeChain.id;
   const dnsFinal = routingMode === 'selected' ? 'dns-direct' : 'dns-remote';
   const baseDnsRules =
     routingMode === 'selected'
       ? remoteDnsRules
       : routingMode === 'bypass-cn'
-        ? [{ rule_set: registerRuleSet('geosite', 'cn'), server: 'dns-direct' }]
+        ? [
+            { domain_suffix: ['cn', 'local', 'localhost', 'lan'], server: 'dns-direct' },
+            { rule_set: registerRuleSet('geosite', 'cn'), server: 'dns-direct' },
+          ]
         : [];
   const dnsRules = [...bootstrapDnsRules, ...baseDnsRules];
+
+  const dnsAddressNeedsResolver = (addr: string): boolean => {
+    const trimmed = addr.trim();
+    if (!trimmed || trimmed === 'local' || trimmed === 'dhcp://auto') return false;
+    try {
+      if (trimmed.includes('://')) {
+        const u = new URL(trimmed);
+        return Boolean(u.hostname && !isIpLiteral(u.hostname));
+      }
+    } catch {
+      return false;
+    }
+    const hostPart = trimmed.split(':')[0];
+    return Boolean(hostPart && !isIpLiteral(hostPart));
+  };
+  const remoteNeedsResolver = dnsAddressNeedsResolver(settings.dnsRemote);
+  const directNeedsResolver = dnsAddressNeedsResolver(settings.dnsDirect);
+  const dnsServers: Array<Record<string, unknown>> = [
+    {
+      tag: 'dns-remote',
+      address: settings.dnsRemote,
+      ...(remoteNeedsResolver ? { address_resolver: 'dns-local' } : {}),
+      detour: ruleSetDetour,
+    },
+    {
+      tag: 'dns-direct',
+      address: settings.dnsDirect,
+      ...(directNeedsResolver ? { address_resolver: 'dns-local' } : {}),
+      detour: 'direct',
+    },
+  ];
+  if (remoteNeedsResolver || directNeedsResolver) {
+    dnsServers.push({
+      tag: 'dns-local',
+      address: 'local',
+      detour: 'direct',
+    });
+  }
 
   const routeSection: Record<string, unknown> = {
     rules: singboxRules,
@@ -489,18 +578,7 @@ export function generateSingboxConfig(
       timestamp: true,
     },
     dns: {
-      servers: [
-        {
-          tag: 'dns-remote',
-          address: settings.dnsRemote,
-          detour: ruleSetDetour,
-        },
-        {
-          tag: 'dns-direct',
-          address: settings.dnsDirect,
-          detour: 'direct',
-        },
-      ],
+      servers: dnsServers,
       rules: dnsRules,
       final: dnsFinal,
       strategy: 'prefer_ipv4',

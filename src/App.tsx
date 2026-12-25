@@ -403,6 +403,55 @@ export default function App() {
     [pushLog, notify],
   );
 
+  const reapplyIfConnected = useCallback(
+    async (
+      overrides: {
+        activeChain?: ProxyChain | null;
+        chains?: ProxyChain[];
+        nodes?: ProxyNode[];
+        rules?: RouteRule[];
+        settings?: ClientSettings;
+      },
+      reason: string,
+    ) => {
+      if (!connected) return;
+      const invoke = getTauriInvoke();
+      if (!invoke) return;
+      const nextSettings = overrides.settings ?? settings;
+      const nextChains = overrides.chains ?? chains;
+      const nextNodes = overrides.nodes ?? nodes;
+      const nextRules = overrides.rules ?? rules;
+      const targetChain =
+        overrides.activeChain ??
+        nextChains.find((c) => c.id === activeChainId) ??
+        nextChains[0] ??
+        null;
+      if (!targetChain || targetChain.hops.length === 0) return;
+
+      try {
+        const configJson = generateSingboxConfig(
+          targetChain,
+          nextChains,
+          nextNodes,
+          nextRules,
+          nextSettings,
+        );
+        await invoke('apply_chain_config', {
+          configJson,
+          mixedPort: nextSettings.mixedPort,
+          enableSystemProxy: nextSettings.systemProxy,
+        });
+        pushLog('info', 'core::singbox', `已热重载内核配置：${reason}`);
+        notify(`${reason}（已立即生效）`);
+      } catch (err) {
+        const rawMsg = err instanceof Error ? err.message : String(err);
+        pushLog('error', 'core::singbox', `热重载失败：${reason}`, rawMsg);
+        notify(`配置未生效，请点右上角重连：${rawMsg.slice(0, 60)}`);
+      }
+    },
+    [connected, settings, chains, nodes, rules, activeChainId, pushLog, notify],
+  );
+
   const handleToggleConnection = async () => {
     if (connecting) return;
     const invoke = getTauriInvoke();
@@ -509,9 +558,15 @@ export default function App() {
         enableSystemProxy: settings.systemProxy,
       });
       setConnected(true);
+      const modeLabel =
+        settings.routingMode === 'selected'
+          ? '仅指定站点代理'
+          : settings.routingMode === 'bypass-cn'
+            ? '绕过国内'
+            : '全局代理';
       const proxyHint = settings.systemProxy
-        ? `系统代理 127.0.0.1:${settings.mixedPort}`
-        : `本地混合端口 127.0.0.1:${settings.mixedPort}`;
+        ? `系统代理 127.0.0.1:${settings.mixedPort} · ${modeLabel}`
+        : `本地混合端口 127.0.0.1:${settings.mixedPort} · ${modeLabel}`;
       pushLog(
         'info',
         'core::singbox',
@@ -1159,27 +1214,27 @@ export default function App() {
               activeChainId={activeChain?.id || ''}
               onSelectChain={(id) => {
                 setActiveChainId(id);
-                notify('已切换主活动代理链');
+                const nextChain = chains.find((c) => c.id === id) || null;
+                if (connected && nextChain) {
+                  void reapplyIfConnected({ activeChain: nextChain }, `已切换到「${nextChain.name}」`);
+                } else {
+                  notify('已切换主活动代理链');
+                }
               }}
               nodes={nodes}
               rules={rules}
               routingMode={settings.routingMode || 'selected'}
               onChangeRoutingMode={(mode) => {
-                setSettings((prev) => ({ ...prev, routingMode: mode }));
-                pushLog(
-                  'info',
-                  'route::mode',
-                  `已切换分流模式为「${
-                    mode === 'selected' ? '仅指定站点代理' : mode === 'bypass-cn' ? '绕过国内' : '全局代理'
-                  }」`,
-                );
-                notify(
-                  mode === 'selected'
-                    ? '已设为仅指定站点代理'
-                    : mode === 'bypass-cn'
-                      ? '已切换为绕过国内'
-                      : '已切换为全局代理',
-                );
+                const nextSettings: ClientSettings = { ...settings, routingMode: mode };
+                const modeLabel =
+                  mode === 'selected' ? '仅指定站点代理' : mode === 'bypass-cn' ? '绕过国内' : '全局代理';
+                setSettings(nextSettings);
+                pushLog('info', 'route::mode', `已切换分流模式为「${modeLabel}」`);
+                if (connected) {
+                  void reapplyIfConnected({ settings: nextSettings }, `已切换为${modeLabel}`);
+                } else {
+                  notify(`已切换为${modeLabel}`);
+                }
               }}
               onUpdateChain={handleUpdateChain}
               onCreateChain={handleCreateChain}
@@ -1187,20 +1242,33 @@ export default function App() {
               onDeleteChain={handleDeleteChain}
               onToggleFault={handleToggleFault}
               onAddRule={(rule) => {
-                setRules((prev) => [
+                const nextRules = [
                   { ...rule, id: `rule-${crypto.randomUUID().slice(0, 6)}` },
-                  ...prev,
-                ]);
-                notify('已添加分流规则');
+                  ...rules,
+                ];
+                setRules(nextRules);
+                if (connected) {
+                  void reapplyIfConnected({ rules: nextRules }, '已添加分流规则');
+                } else {
+                  notify('已添加分流规则');
+                }
               }}
-              onToggleRule={(ruleId) =>
-                setRules((prev) =>
-                  prev.map((r) => (r.id === ruleId ? { ...r, enabled: !r.enabled } : r)),
-                )
-              }
-              onDeleteRule={(ruleId) =>
-                setRules((prev) => prev.filter((r) => r.id !== ruleId))
-              }
+              onToggleRule={(ruleId) => {
+                const nextRules = rules.map((r) =>
+                  r.id === ruleId ? { ...r, enabled: !r.enabled } : r,
+                );
+                setRules(nextRules);
+                if (connected) {
+                  void reapplyIfConnected({ rules: nextRules }, '已更新分流规则');
+                }
+              }}
+              onDeleteRule={(ruleId) => {
+                const nextRules = rules.filter((r) => r.id !== ruleId);
+                setRules(nextRules);
+                if (connected) {
+                  void reapplyIfConnected({ rules: nextRules }, '已删除分流规则');
+                }
+              }}
             />
           )}
 

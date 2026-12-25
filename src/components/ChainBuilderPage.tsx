@@ -55,6 +55,14 @@ export function ChainBuilderPage({
   const [newRuleTarget, setNewRuleTarget] = useState(activeChainId);
   const [showAdvancedFailover, setShowAdvancedFailover] = useState(false);
 
+  const customNodes = nodes.filter((n) => !n.subscriptionId);
+  const subNodes = nodes.filter((n) => Boolean(n.subscriptionId));
+  const [quickExitId, setQuickExitId] = useState('');
+  const resolvedQuickExitId =
+    quickExitId && customNodes.some((n) => n.id === quickExitId)
+      ? quickExitId
+      : customNodes[0]?.id || '';
+
   const chain = chains.find((c) => c.id === editingChainId) || chains[0] || null;
   const nodeMap = new Map(nodes.map((n) => [n.id, n]));
 
@@ -101,8 +109,8 @@ export function ChainBuilderPage({
       warnings.push(`出口节点「${n.name}」不支持 UDP 转发，QUIC/DNS 请求可能降级`);
     }
     if (n.latencyMs !== null) totalEstLatency += n.latencyMs;
-    if (i > 0 && h.backupNodeIds.length === 0) {
-      warnings.push(`跳点 0${i + 1} 未配置备用节点，故障时无法自动切换`);
+    if (i === 0 && chain.hops.length > 1 && h.backupNodeIds.length === 0) {
+      warnings.push('前置跳板未配置备用节点，建议点击下方「全选订阅」让内核自动选最快节点');
     }
   });
   if (totalEstLatency > 260) {
@@ -154,6 +162,63 @@ export function ChainBuilderPage({
         };
       }),
     );
+  };
+
+  const handleSetBackupIds = (hopId: string, nextIds: string[]) => {
+    updateHops(
+      chain.hops.map((h) => {
+        if (h.id !== hopId) return h;
+        return {
+          ...h,
+          backupNodeIds: Array.from(new Set(nextIds.filter((id) => id !== h.nodeId))),
+        };
+      }),
+    );
+  };
+
+  const handleApplySmartRelay = () => {
+    const exitNode = customNodes.find((n) => n.id === resolvedQuickExitId) || customNodes[0];
+    if (!exitNode || subNodes.length === 0) return;
+
+    const sortedSubs = [...subNodes].sort((a, b) => {
+      const aBad = a.simulatedFault || a.status === 'offline' ? 1 : 0;
+      const bBad = b.simulatedFault || b.status === 'offline' ? 1 : 0;
+      if (aBad !== bBad) return aBad - bBad;
+      const la = a.latencyMs && a.latencyMs > 0 ? a.latencyMs : Number.POSITIVE_INFINITY;
+      const lb = b.latencyMs && b.latencyMs > 0 ? b.latencyMs : Number.POSITIVE_INFINITY;
+      return la - lb;
+    });
+    const entryNode = sortedSubs[0];
+    const backupIds = sortedSubs.slice(1).map((n) => n.id);
+
+    onUpdateChain({
+      ...chain,
+      hops: [
+        {
+          id: `hop-${crypto.randomUUID().slice(0, 6)}`,
+          role: 'entry',
+          nodeId: entryNode.id,
+          activeNodeId: entryNode.id,
+          backupNodeIds: backupIds,
+          paddingEnabled: false,
+          multiplex: false,
+        },
+        {
+          id: `hop-${crypto.randomUUID().slice(0, 6)}`,
+          role: 'exit',
+          nodeId: exitNode.id,
+          activeNodeId: exitNode.id,
+          backupNodeIds: [],
+          paddingEnabled: false,
+          multiplex: false,
+        },
+      ],
+      failover: {
+        ...chain.failover,
+        enabled: true,
+      },
+      updatedAt: new Date().toISOString().slice(0, 16).replace('T', ' '),
+    });
   };
 
   const handleSubmitRule = (e: React.FormEvent) => {
@@ -279,6 +344,41 @@ export function ChainBuilderPage({
               />
             </div>
           </div>
+
+          {/* 1-Click Smart Relay Builder: Subscription Pool -> Custom Exit VPS */}
+          {customNodes.length > 0 && subNodes.length > 0 && (
+            <div className="rounded-lg bg-blue-600/8 dark:bg-blue-500/10 border border-blue-500/25 px-4 py-3 flex flex-wrap items-center justify-between gap-3">
+              <div className="space-y-0.5 min-w-0">
+                <div className="text-xs font-medium text-blue-700 dark:text-blue-300">
+                  快捷组链：订阅节点自动跳板 → 自定义 VPS 落地
+                </div>
+                <div className="text-[11px] text-slate-600 dark:text-slate-400">
+                  自动将全部 {subNodes.length} 个订阅节点放入前置测速池（哪个快走哪个），无需逐个勾选
+                </div>
+              </div>
+              <div className="flex flex-wrap items-center gap-2 shrink-0">
+                <select
+                  value={resolvedQuickExitId}
+                  onChange={(e) => setQuickExitId(e.target.value)}
+                  className="px-2.5 py-1.5 text-xs rounded-md border border-blue-500/30 bg-white dark:bg-[#141B29] text-slate-900 dark:text-slate-100"
+                >
+                  {customNodes.map((n) => (
+                    <option key={n.id} value={n.id}>
+                      落地：{n.name}
+                    </option>
+                  ))}
+                </select>
+                <button
+                  type="button"
+                  onClick={handleApplySmartRelay}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-md bg-blue-600 hover:bg-blue-500 text-white transition-colors whitespace-nowrap"
+                >
+                  <Zap className="w-3.5 h-3.5" />
+                  <span>一键生成跳板链</span>
+                </button>
+              </div>
+            </div>
+          )}
 
           {/* Integrity Validation Strip */}
           {warnings.length > 0 ? (
@@ -426,11 +526,24 @@ export function ChainBuilderPage({
                         }
                         className="w-full px-2.5 py-2 text-xs rounded-md border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#141B29] text-slate-900 dark:text-slate-100"
                       >
-                        {nodes.map((n) => (
-                          <option key={n.id} value={n.id}>
-                            {n.name} ({PROTOCOL_LABELS[n.protocol]} · {formatLatency(n.latencyMs)})
-                          </option>
-                        ))}
+                        {customNodes.length > 0 && (
+                          <optgroup label="自定义节点（适合落地）">
+                            {customNodes.map((n) => (
+                              <option key={n.id} value={n.id}>
+                                {n.name} ({PROTOCOL_LABELS[n.protocol]} · {formatLatency(n.latencyMs)})
+                              </option>
+                            ))}
+                          </optgroup>
+                        )}
+                        {subNodes.length > 0 && (
+                          <optgroup label="订阅节点（适合前置跳板）">
+                            {subNodes.map((n) => (
+                              <option key={n.id} value={n.id}>
+                                {n.name} ({PROTOCOL_LABELS[n.protocol]} · {formatLatency(n.latencyMs)})
+                              </option>
+                            ))}
+                          </optgroup>
+                        )}
                       </select>
                     </div>
 
@@ -478,28 +591,108 @@ export function ChainBuilderPage({
                   )}
 
                   {/* Backup node pool for automatic failover */}
-                  <div className="pt-2 border-t border-slate-200/70 dark:border-slate-800/80">
-                    <div className="text-[11px] text-slate-500 dark:text-slate-400 mb-2">
-                      故障转移备用节点（当前跳点超时后自动接管）
-                    </div>
-                    <div className="flex flex-wrap gap-2 max-h-36 overflow-y-auto pr-1">
-                      {backupCandidates.map((candidate) => {
-                        const checked = hop.backupNodeIds.includes(candidate.id);
-                        return (
+                  <div className="pt-2 border-t border-slate-200/70 dark:border-slate-800/80 space-y-2.5">
+                    <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                      <span className="text-slate-500 dark:text-slate-400">
+                        故障转移备用池（已选 {hop.backupNodeIds.length} 个，哪个快自动跳哪个）
+                      </span>
+                      <div className="inline-flex items-center gap-2">
+                        {subNodes.length > 0 && (
                           <button
-                            key={candidate.id}
                             type="button"
-                            onClick={() => handleToggleBackup(hop.id, candidate.id)}
-                            className={`px-2.5 py-1 rounded text-[11px] border transition-colors whitespace-nowrap ${
-                              checked
-                                ? 'bg-blue-600/10 border-blue-500/40 text-blue-600 dark:bg-blue-500/15 dark:text-blue-400'
-                                : 'border-slate-200 dark:border-slate-700/80 text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-200'
-                            }`}
+                            onClick={() =>
+                              handleSetBackupIds(
+                                hop.id,
+                                subNodes.map((n) => n.id),
+                              )
+                            }
+                            className="text-blue-600 dark:text-blue-400 hover:underline whitespace-nowrap"
                           >
-                            {candidate.name}
+                            全选订阅
                           </button>
-                        );
-                      })}
+                        )}
+                        {customNodes.length > 0 && (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              handleSetBackupIds(
+                                hop.id,
+                                customNodes.map((n) => n.id),
+                              )
+                            }
+                            className="text-slate-600 dark:text-slate-300 hover:underline whitespace-nowrap"
+                          >
+                            全选自定义
+                          </button>
+                        )}
+                        {hop.backupNodeIds.length > 0 && (
+                          <button
+                            type="button"
+                            onClick={() => handleSetBackupIds(hop.id, [])}
+                            className="text-slate-500 dark:text-slate-400 hover:text-red-500 whitespace-nowrap"
+                          >
+                            清空
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                    <div className="space-y-2 max-h-44 overflow-y-auto pr-1">
+                      {backupCandidates.some((n) => !n.subscriptionId) && (
+                        <div className="space-y-1">
+                          <div className="text-[10.5px] text-blue-600/80 dark:text-blue-400/80 font-medium">
+                            自定义节点
+                          </div>
+                          <div className="flex flex-wrap gap-1.5">
+                            {backupCandidates
+                              .filter((n) => !n.subscriptionId)
+                              .map((candidate) => {
+                                const checked = hop.backupNodeIds.includes(candidate.id);
+                                return (
+                                  <button
+                                    key={candidate.id}
+                                    type="button"
+                                    onClick={() => handleToggleBackup(hop.id, candidate.id)}
+                                    className={`px-2.5 py-1 rounded text-[11px] border transition-colors whitespace-nowrap ${
+                                      checked
+                                        ? 'bg-blue-600/10 border-blue-500/40 text-blue-600 dark:bg-blue-500/15 dark:text-blue-400'
+                                        : 'border-slate-200 dark:border-slate-700/80 text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-200'
+                                    }`}
+                                  >
+                                    {candidate.name}
+                                  </button>
+                                );
+                              })}
+                          </div>
+                        </div>
+                      )}
+                      {backupCandidates.some((n) => Boolean(n.subscriptionId)) && (
+                        <div className="space-y-1">
+                          <div className="text-[10.5px] text-slate-500 dark:text-slate-400 font-medium">
+                            订阅节点（跳板池）
+                          </div>
+                          <div className="flex flex-wrap gap-1.5">
+                            {backupCandidates
+                              .filter((n) => Boolean(n.subscriptionId))
+                              .map((candidate) => {
+                                const checked = hop.backupNodeIds.includes(candidate.id);
+                                return (
+                                  <button
+                                    key={candidate.id}
+                                    type="button"
+                                    onClick={() => handleToggleBackup(hop.id, candidate.id)}
+                                    className={`px-2.5 py-1 rounded text-[11px] border transition-colors whitespace-nowrap ${
+                                      checked
+                                        ? 'bg-blue-600/10 border-blue-500/40 text-blue-600 dark:bg-blue-500/15 dark:text-blue-400'
+                                        : 'border-slate-200 dark:border-slate-700/80 text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-200'
+                                    }`}
+                                  >
+                                    {candidate.name}
+                                  </button>
+                                );
+                              })}
+                          </div>
+                        </div>
+                      )}
                     </div>
                   </div>
                 </div>
