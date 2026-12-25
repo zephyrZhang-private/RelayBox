@@ -19,6 +19,14 @@ function safeBase64Decode(input: string): string | null {
   }
 }
 
+function safeDecodeUriComponent(value: string): string {
+  try {
+    return decodeURIComponent(value);
+  } catch {
+    return value;
+  }
+}
+
 function makeTag(prefix: string, server: string, port: number): string {
   const cleanHost = server.replace(/[^a-zA-Z0-9]/g, '-').slice(0, 12);
   const rand = Math.random().toString(36).slice(2, 6);
@@ -73,7 +81,7 @@ function parseSingleUri(raw: string, subscriptionId?: string): ProxyNode | null 
   try {
     if (line.startsWith('vless://')) {
       const url = new URL(line);
-      const name = decodeURIComponent(url.hash.slice(1) || `VLESS ${url.hostname}`);
+      const name = safeDecodeUriComponent(url.hash.slice(1) || `VLESS ${url.hostname}`);
       const params = url.searchParams;
       const security = (params.get('security') || 'tls').toLowerCase();
       const transport = normalizeTransport(params.get('type'));
@@ -102,12 +110,12 @@ function parseSingleUri(raw: string, subscriptionId?: string): ProxyNode | null 
         fingerprint:
           (params.get('fp') as ProxyNode['fingerprint']) ||
           (encryption === 'reality' ? 'chrome' : undefined),
-        uuidOrKey: decodeURIComponent(url.username),
+        uuidOrKey: safeDecodeUriComponent(url.username),
         publicKey: params.get('pbk') || undefined,
         shortId: params.get('sid') || undefined,
         alpn: alpnParam ? alpnParam.split(',').map((s) => s.trim()).filter(Boolean) : undefined,
         flow,
-        wsPath: params.get('path') ? decodeURIComponent(params.get('path')!) : undefined,
+        wsPath: params.get('path') || undefined,
         wsHost,
         grpcServiceName: params.get('serviceName') || undefined,
         allowInsecure: allowInsecure || undefined,
@@ -128,7 +136,7 @@ function parseSingleUri(raw: string, subscriptionId?: string): ProxyNode | null 
 
     if (line.startsWith('trojan://')) {
       const url = new URL(line);
-      const name = decodeURIComponent(url.hash.slice(1) || `Trojan ${url.hostname}`);
+      const name = safeDecodeUriComponent(url.hash.slice(1) || `Trojan ${url.hostname}`);
       const { region, code } = guessRegion(name);
       const params = url.searchParams;
       const alpnParam = params.get('alpn');
@@ -150,11 +158,11 @@ function parseSingleUri(raw: string, subscriptionId?: string): ProxyNode | null 
         sni: sniParam || wsHost || url.hostname,
         fingerprint: (params.get('fp') as ProxyNode['fingerprint']) || undefined,
         alpn: alpnParam ? alpnParam.split(',').map((s) => s.trim()).filter(Boolean) : undefined,
-        wsPath: params.get('path') ? decodeURIComponent(params.get('path')!) : undefined,
+        wsPath: params.get('path') || undefined,
         wsHost,
         grpcServiceName: params.get('serviceName') || undefined,
         allowInsecure: allowInsecure || undefined,
-        uuidOrKey: decodeURIComponent(url.username),
+        uuidOrKey: safeDecodeUriComponent(url.username),
         muxEnabled: false,
         udpSupported: true,
         latencyMs: null,
@@ -173,13 +181,13 @@ function parseSingleUri(raw: string, subscriptionId?: string): ProxyNode | null 
     if (line.startsWith('hysteria2://') || line.startsWith('hy2://')) {
       const normalized = line.replace(/^hy2:\/\//, 'hysteria2://');
       const url = new URL(normalized);
-      const name = decodeURIComponent(url.hash.slice(1) || `Hysteria2 ${url.hostname}`);
+      const name = safeDecodeUriComponent(url.hash.slice(1) || `Hysteria2 ${url.hostname}`);
       const { region, code } = guessRegion(name);
       const params = url.searchParams;
       const insecureParam = (params.get('insecure') || params.get('allowInsecure') || '').toLowerCase();
       const allowInsecure = insecureParam === '1' || insecureParam === 'true';
-      const userPart = decodeURIComponent(url.username);
-      const passPart = url.password ? decodeURIComponent(url.password) : '';
+      const userPart = safeDecodeUriComponent(url.username);
+      const passPart = url.password ? safeDecodeUriComponent(url.password) : '';
       const fullPassword = passPart ? `${userPart}:${passPart}` : userPart;
       const obfsType = params.get('obfs') || undefined;
       const obfsPassword = params.get('obfs-password') || undefined;
@@ -195,7 +203,7 @@ function parseSingleUri(raw: string, subscriptionId?: string): ProxyNode | null 
         port: Number(url.port) || 443,
         transport: 'quic',
         encryption: 'tls13',
-        sni: params.get('sni') || url.hostname,
+        sni: params.get('sni') || params.get('peer') || url.hostname,
         alpn: params.get('alpn')
           ? params.get('alpn')!.split(',').map((s) => s.trim()).filter(Boolean)
           : ['h3'],
@@ -224,7 +232,7 @@ function parseSingleUri(raw: string, subscriptionId?: string): ProxyNode | null 
       const hashIdx = withoutScheme.indexOf('#');
       const name =
         hashIdx >= 0
-          ? decodeURIComponent(withoutScheme.slice(hashIdx + 1))
+          ? safeDecodeUriComponent(withoutScheme.slice(hashIdx + 1))
           : 'Shadowsocks 节点';
       const core = hashIdx >= 0 ? withoutScheme.slice(0, hashIdx) : withoutScheme;
       let method = '2022-blake3-aes-256-gcm';
@@ -232,9 +240,11 @@ function parseSingleUri(raw: string, subscriptionId?: string): ProxyNode | null 
       let hostPort = '';
 
       if (core.includes('@')) {
-        const [cred, addr] = core.split('@');
+        const atIdx = core.lastIndexOf('@');
+        const rawCred = safeDecodeUriComponent(core.slice(0, atIdx));
+        const addr = core.slice(atIdx + 1);
         hostPort = addr.split('?')[0];
-        const decodedCred = cred.includes(':') ? cred : safeBase64Decode(cred) || cred;
+        const decodedCred = rawCred.includes(':') ? rawCred : safeBase64Decode(rawCred) || rawCred;
         const colonIdx = decodedCred.indexOf(':');
         if (colonIdx > 0) {
           method = decodedCred.slice(0, colonIdx);
@@ -243,7 +253,9 @@ function parseSingleUri(raw: string, subscriptionId?: string): ProxyNode | null 
       } else {
         const decoded = safeBase64Decode(core.split('?')[0]);
         if (decoded && decoded.includes('@')) {
-          const [cred, addr] = decoded.split('@');
+          const atIdx = decoded.lastIndexOf('@');
+          const cred = decoded.slice(0, atIdx);
+          const addr = decoded.slice(atIdx + 1);
           hostPort = addr;
           const colonIdx = cred.indexOf(':');
           if (colonIdx > 0) {
@@ -352,7 +364,7 @@ function parseSingleUri(raw: string, subscriptionId?: string): ProxyNode | null 
 
     if (line.startsWith('tuic://')) {
       const url = new URL(line);
-      const name = decodeURIComponent(url.hash.slice(1) || `TUIC ${url.hostname}`);
+      const name = safeDecodeUriComponent(url.hash.slice(1) || `TUIC ${url.hostname}`);
       const { region, code } = guessRegion(name);
       return {
         id: `node-${crypto.randomUUID().slice(0, 8)}`,
@@ -365,7 +377,7 @@ function parseSingleUri(raw: string, subscriptionId?: string): ProxyNode | null 
         port: Number(url.port) || 443,
         transport: 'quic',
         encryption: 'tls13',
-        sni: url.searchParams.get('sni') || url.hostname,
+        sni: url.searchParams.get('sni') || url.searchParams.get('peer') || url.hostname,
         alpn: url.searchParams.get('alpn')
           ? url.searchParams.get('alpn')!.split(',').map((s) => s.trim()).filter(Boolean)
           : ['h3'],
@@ -373,8 +385,8 @@ function parseSingleUri(raw: string, subscriptionId?: string): ProxyNode | null 
           parseBoolParam(url.searchParams.get('allow_insecure')) ||
           parseBoolParam(url.searchParams.get('insecure')) ||
           undefined,
-        uuidOrKey: decodeURIComponent(url.username),
-        password: decodeURIComponent(url.password),
+        uuidOrKey: safeDecodeUriComponent(url.username),
+        password: safeDecodeUriComponent(url.password),
         muxEnabled: false,
         udpSupported: true,
         latencyMs: null,
@@ -553,8 +565,28 @@ export interface ParseSubscriptionResult {
   };
 }
 
+function stripYamlInlineComment(val: string): string {
+  let quote: '"' | "'" | null = null;
+  for (let i = 0; i < val.length; i += 1) {
+    const ch = val[i];
+    const prev = i > 0 ? val[i - 1] : '';
+    if (quote) {
+      if (ch === quote && prev !== '\\') quote = null;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      continue;
+    }
+    if (ch === '#' && (i === 0 || /\s/.test(prev))) {
+      return val.slice(0, i).trim();
+    }
+  }
+  return val.trim();
+}
+
 function unquoteYaml(val: string): string {
-  const s = val.trim();
+  const s = stripYamlInlineComment(val);
   if (
     (s.startsWith('"') && s.endsWith('"')) ||
     (s.startsWith("'") && s.endsWith("'"))
@@ -668,8 +700,14 @@ function parseClashYamlProxies(yaml: string, subscriptionId?: string): ProxyNode
         current['reality-opts.public-key'] || current['public-key'] || undefined;
       const shortId =
         current['reality-opts.short-id'] || current['short-id'] || undefined;
+      const tlsExplicitTrue = current.tls === 'true' || current.tls === '1';
       const tlsDisabled =
-        current.tls === 'false' && mappedType !== 'hysteria2' && mappedType !== 'tuic';
+        mappedType !== 'hysteria2' &&
+        mappedType !== 'tuic' &&
+        mappedType !== 'trojan' &&
+        (mappedType === 'vmess' || mappedType === 'vless'
+          ? !tlsExplicitTrue && !publicKey && !current.reality
+          : current.tls === 'false');
       const encryption: EncryptionLayer =
         mappedType === 'wireguard'
           ? 'wireguard_noise'
@@ -824,7 +862,7 @@ function parseClashYamlProxies(yaml: string, subscriptionId?: string): ProxyNode
         if (v.startsWith('{') && v.endsWith('}')) {
           flattenYamlFlowObject(v, current, k);
         } else if (v === '') {
-          scopeStack.push({ indent: indent + 2, key: k });
+          scopeStack.push({ indent, key: k });
         } else {
           current[k] = unquoteYaml(v);
         }
@@ -1000,11 +1038,17 @@ export function parseSubscriptionPayload(
           flow,
           wsPath: trans.path ? String(trans.path) : undefined,
           wsHost: headers.Host
-            ? String(headers.Host)
+            ? Array.isArray(headers.Host)
+              ? String(headers.Host[0] || '')
+              : String(headers.Host)
             : headers.host
-              ? String(headers.host)
+              ? Array.isArray(headers.host)
+                ? String(headers.host[0] || '')
+                : String(headers.host)
               : trans.host
-                ? String(trans.host)
+                ? Array.isArray(trans.host)
+                  ? String(trans.host[0] || '')
+                  : String(trans.host)
                 : undefined,
           grpcServiceName: trans.service_name ? String(trans.service_name) : undefined,
           obfsType:

@@ -271,6 +271,14 @@ export default function App() {
   const [settings, setSettings] = useState<ClientSettings>(initial.settings);
   const [relayPool, setRelayPool] = useState<RelayPoolConfig>(initial.relayPool);
   const [screeningPool, setScreeningPool] = useState(false);
+  const [testingActiveChain, setTestingActiveChain] = useState(false);
+  const [activeChainTestResult, setActiveChainTestResult] = useState<{
+    ok: boolean;
+    latencyMs: number;
+    statusCode: number | null;
+    testedAt: string;
+    message?: string;
+  } | null>(null);
   const [logs, setLogs] = useState<LogEntry[]>(initial.logs);
   const [toast, setToast] = useState<string | null>(null);
   const toastTimerRef = useRef<number | null>(null);
@@ -518,6 +526,7 @@ export default function App() {
           await invoke('disconnect_core');
         }
         setConnected(false);
+        setActiveChainTestResult(null);
         pushLog('info', 'core::singbox', '已断开代理连接并恢复系统代理设置');
         notify('已断开连接，已恢复系统代理');
       } catch (err) {
@@ -665,10 +674,35 @@ export default function App() {
     }
   };
 
+  const isUdpOnlyProtocol = (protocol: ProxyNode['protocol']) =>
+    protocol === 'hysteria2' || protocol === 'tuic' || protocol === 'wireguard';
+
   const handleProbeNode = useCallback(
     async (nodeId: string) => {
       const target = nodesRef.current.find((n) => n.id === nodeId);
       if (!target) return;
+
+      if (isUdpOnlyProtocol(target.protocol)) {
+        setNodes((prev) =>
+          prev.map((n) =>
+            n.id === nodeId
+              ? {
+                  ...n,
+                  status: n.simulatedFault ? ('offline' as const) : ('online' as const),
+                  lastCheckedAt: nowTimeStr(),
+                }
+              : n,
+          ),
+        );
+        pushLog(
+          'info',
+          'chain::probe',
+          `节点「${target.name}」为 UDP/QUIC 协议，跳过 TCP 端口测速（避免误判离线）`,
+          `${target.server}:${target.port}`,
+        );
+        notify(`${target.name} 为 UDP 协议，已跳过 TCP 测速并保留可用状态`);
+        return;
+      }
 
       const invoke = getTauriInvoke();
       if (!invoke) {
@@ -742,6 +776,59 @@ export default function App() {
     [pushLog, notify],
   );
 
+  const handleTestActiveChain = useCallback(async () => {
+    if (testingActiveChain) return;
+    if (!connected) {
+      notify('请先点击右上角「连接」后再测试当前链路');
+      return;
+    }
+    const invoke = getTauriInvoke();
+    if (!invoke) {
+      notify('网页预览模式无法测速，请在桌面端连接后测试当前链路');
+      return;
+    }
+
+    setTestingActiveChain(true);
+    try {
+      const res = await invoke<{
+        ok: boolean;
+        status_code: number | null;
+        latency_ms: number;
+        target_url: string;
+      }>('test_proxy_port', {
+        port: settings.mixedPort,
+        targetUrl: settings.probeUrl,
+      });
+      const testedAt = nowTimeStr();
+      setActiveChainTestResult({
+        ok: res.ok,
+        latencyMs: res.latency_ms,
+        statusCode: res.status_code,
+        testedAt,
+      });
+      pushLog(
+        res.ok ? 'info' : 'warn',
+        'chain::test',
+        `当前链路端到端测速：${res.latency_ms} ms（HTTP ${res.status_code ?? '-'}）`,
+        res.target_url,
+      );
+      notify(`当前链路延迟：${res.latency_ms} ms`);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      setActiveChainTestResult({
+        ok: false,
+        latencyMs: 0,
+        statusCode: null,
+        testedAt: nowTimeStr(),
+        message: msg,
+      });
+      pushLog('warn', 'chain::test', '当前链路端到端测速失败', msg);
+      notify(`测速失败：${msg.slice(0, 60)}`);
+    } finally {
+      setTestingActiveChain(false);
+    }
+  }, [connected, testingActiveChain, settings.mixedPort, settings.probeUrl, pushLog, notify]);
+
   const handleProbeAll = useCallback(async () => {
     const snapshot = nodesRef.current;
     if (snapshot.length === 0) {
@@ -756,8 +843,14 @@ export default function App() {
       return;
     }
 
+    const tcpTargets = snapshot.filter((n) => !isUdpOnlyProtocol(n.protocol));
+    const skippedUdpCount = snapshot.length - tcpTargets.length;
     setProbingAll(true);
-    setNodes((prev) => prev.map((n) => ({ ...n, status: 'probing' as const })));
+    setNodes((prev) =>
+      prev.map((n) =>
+        isUdpOnlyProtocol(n.protocol) ? n : { ...n, status: 'probing' as const },
+      ),
+    );
 
     const concurrency = Math.max(1, Math.min(12, settings.probeConcurrency || 6));
     let okCount = 0;
@@ -766,9 +859,9 @@ export default function App() {
     let cursor = 0;
 
     const worker = async () => {
-      while (cursor < snapshot.length) {
+      while (cursor < tcpTargets.length) {
         const idx = cursor++;
-        const node = snapshot[idx];
+        const node = tcpTargets[idx];
         try {
           const rtt = await invoke<number>('probe_node_tcp', {
             server: node.server,
@@ -807,16 +900,17 @@ export default function App() {
 
     try {
       await Promise.all(
-        Array.from({ length: Math.min(concurrency, snapshot.length) }, () => worker()),
+        Array.from({ length: Math.min(concurrency, tcpTargets.length) }, () => worker()),
       );
       const mergedNodes = snapshot.map((n) => ({ ...n, ...(latestResults.get(n.id) || {}) }));
       triggerFailoverCheck(mergedNodes);
+      const udpNote = skippedUdpCount > 0 ? `，跳过 ${skippedUdpCount} 个 UDP 节点` : '';
       pushLog(
         'info',
         'chain::probe',
-        `批量 TCP 测速完成：${okCount} 个可用，${failCount} 个超时`,
+        `批量 TCP 测速完成：${okCount} 个可用，${failCount} 个超时${udpNote}`,
       );
-      notify(`测速完成：${okCount} 个可用，${failCount} 个超时`);
+      notify(`测速完成：${okCount} 个可用，${failCount} 个超时${udpNote}`);
     } finally {
       setProbingAll(false);
     }
@@ -838,11 +932,13 @@ export default function App() {
         ...poolSnapshot.entryPoolIds,
         ...poolSnapshot.exitPoolIds,
       ]);
-      const targets = nodesRef.current.filter((n) => targetIdSet.has(n.id));
-      if (targets.length === 0) {
+      const allSelected = nodesRef.current.filter((n) => targetIdSet.has(n.id));
+      if (allSelected.length === 0) {
         if (!silent) notify('跳板池暂无已选节点，请先勾选前置或落地候选');
         return;
       }
+      const targets = allSelected.filter((n) => !isUdpOnlyProtocol(n.protocol));
+      const skippedUdpCount = allSelected.length - targets.length;
 
       screeningPoolRef.current = true;
       setScreeningPool(true);
@@ -901,9 +997,9 @@ export default function App() {
         setNodes(updatedNodes);
         setRelayPool(updatedPool);
 
-        // Only reload sing-box when a pool-driven chain is connected AND active pool membership changed
+        // Only reload sing-box on manual screening so silent background probes never sever long-lived connections
         const active = chains.find((c) => c.id === activeChainId) || chains[0] || null;
-        if (connected && active?.useRelayPool) {
+        if (!silent && connected && active?.useRelayPool) {
           const nextSig = resolveRelayPool(updatedPool, updatedNodes).signature;
           if (nextSig !== lastAppliedPoolSigRef.current) {
             await reapplyIfConnected(
@@ -914,12 +1010,13 @@ export default function App() {
         }
 
         if (!silent) {
+          const udpNote = skippedUdpCount > 0 ? `，保留 ${skippedUdpCount} 个 UDP 节点` : '';
           pushLog(
             'info',
             'pool::screen',
-            `跳板池筛选完成：${okCount} 个可用，${failCount} 个不可用`,
+            `跳板池筛选完成：${okCount} 个可用，${failCount} 个不可用${udpNote}`,
           );
-          notify(`跳板池筛选完成：${okCount} 个可用，${failCount} 个不可用`);
+          notify(`跳板池筛选完成：${okCount} 个可用，${failCount} 个不可用${udpNote}`);
         }
       } finally {
         screeningPoolRef.current = false;
@@ -928,6 +1025,9 @@ export default function App() {
     },
     [notify, pushLog, chains, activeChainId, connected, reapplyIfConnected],
   );
+
+  const screenPoolRef = useRef(handleScreenPool);
+  screenPoolRef.current = handleScreenPool;
 
   // Lightweight resource-friendly periodic pool screening (desktop only)
   useEffect(() => {
@@ -942,10 +1042,10 @@ export default function App() {
       ) {
         return;
       }
-      void handleScreenPool(true);
+      void screenPoolRef.current(true);
     }, intervalMs);
     return () => window.clearInterval(timer);
-  }, [relayPool.backgroundProbeEnabled, relayPool.probeIntervalSec, handleScreenPool]);
+  }, [relayPool.backgroundProbeEnabled, relayPool.probeIntervalSec]);
 
   const handleToggleFault = useCallback(
     (nodeId: string) => {
@@ -1065,11 +1165,26 @@ export default function App() {
 
   const handleDeleteChain = (chainId: string) => {
     const nextChains = chains.filter((c) => c.id !== chainId);
+    const deletedActive = activeChainId === chainId;
     setChains(nextChains);
-    if (activeChainId === chainId) {
+    if (deletedActive) {
       setActiveChainId(nextChains[0]?.id || '');
     }
-    if (nextChains.length === 0) setConnected(false);
+    if (nextChains.length === 0) {
+      if (connected) {
+        const invoke = getTauriInvoke();
+        if (invoke) {
+          void invoke('disconnect_core').catch(() => {});
+        }
+        setConnected(false);
+        pushLog('info', 'core::singbox', '已删除最后一条代理链，已断开并恢复系统代理');
+      }
+    } else if (deletedActive && connected) {
+      void reapplyIfConnected(
+        { activeChain: nextChains[0], chains: nextChains },
+        `已切换至「${nextChains[0].name}」`,
+      );
+    }
     notify('已删除代理链');
   };
 
@@ -1170,7 +1285,20 @@ export default function App() {
       });
 
       const mergedNodes = [...reconciledSubNodes, ...otherNodes];
+      const validNodeIds = new Set(mergedNodes.map((n) => n.id));
       setNodes(mergedNodes);
+      setChains((prev) =>
+        prev.map((c) => ({
+          ...c,
+          hops: c.hops
+            .filter((h) => validNodeIds.has(h.nodeId))
+            .map((h) => ({
+              ...h,
+              backupNodeIds: h.backupNodeIds.filter((bid) => validNodeIds.has(bid)),
+              activeNodeId: validNodeIds.has(h.activeNodeId) ? h.activeNodeId : h.nodeId,
+            })),
+        })),
+      );
       setRelayPool((prev) => {
         const pruned = pruneAndAutoPopulatePool(prev, mergedNodes);
         if (prev.autoIncludeSubs) {
@@ -1376,13 +1504,16 @@ export default function App() {
             <OverviewPage
               chains={chains}
               activeChain={activeChain}
-              onSelectChain={setActiveChainId}
+              onSelectChain={(id) => {
+                setActiveChainId(id);
+                setActiveChainTestResult(null);
+              }}
               nodes={nodes}
               settings={settings}
               connected={connected}
-              probingAll={probingAll}
-              onProbeChain={handleProbeAll}
-              onProbeNode={handleProbeNode}
+              testingChain={testingActiveChain}
+              chainTestResult={activeChainTestResult}
+              onTestActiveChain={() => void handleTestActiveChain()}
               onManualSwitchHopBackup={handleManualSwitchHopBackup}
               onNavigateConfig={() => setSection('config')}
               onNavigateBuilder={() => setSection('chains')}

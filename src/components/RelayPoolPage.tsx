@@ -3,6 +3,7 @@ import { Check, RefreshCw, Search } from 'lucide-react';
 import { ProxyNode, RelayPoolConfig, SubscriptionSource } from '../types/proxy';
 import { PROTOCOL_LABELS, formatLatency } from '../utils/format';
 import { isNodeHealthyForPool, resolveRelayPool } from '../utils/relayPool';
+import { HelpTip } from './HelpTip';
 
 interface RelayPoolPageProps {
   nodes: ProxyNode[];
@@ -135,14 +136,12 @@ export function RelayPoolPage({
     quickPrimaryIds: string[];
   }) => (
     <section className="surface-panel p-5 space-y-4">
-      <div className="flex flex-wrap items-start justify-between gap-3">
-        <div>
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div className="flex items-center gap-1.5">
           <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
             {config.title}
           </h3>
-          <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
-            {config.subtitle}
-          </p>
+          <HelpTip align="left" text={config.subtitle} />
         </div>
         <div className="text-right text-xs">
           <span className="font-mono tabular-nums font-semibold text-slate-900 dark:text-slate-100">
@@ -262,13 +261,14 @@ export function RelayPoolPage({
     <div className="space-y-6">
       {/* Summary & primary action strip */}
       <section className="surface-panel p-5 flex flex-wrap items-center justify-between gap-4">
-        <div className="space-y-1 min-w-0">
+        <div className="flex items-center gap-1.5 min-w-0">
           <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
             动态跳板池
           </h2>
-          <p className="text-xs text-slate-500 dark:text-slate-400">
-            选好前置与落地候选节点后，系统会自动剔除不可用节点并按延迟排序；前往「链式路由」勾选「启用跳板池」即可自动接管。
-          </p>
+          <HelpTip
+            align="left"
+            text="选好前置与落地候选节点后，系统会自动剔除不可用节点并按延迟排序；前往「链式路由」勾选「启用跳板池」即可自动接管。"
+          />
         </div>
 
         <div className="flex flex-wrap items-center gap-3 shrink-0">
@@ -298,7 +298,7 @@ export function RelayPoolPage({
       <div className="grid grid-cols-1 xl:grid-cols-2 gap-5 items-start">
         {renderPoolCard({
           title: '前置跳板池（入口）',
-          subtitle: '建议放入机场订阅节点，连接时自动从可用节点里挑最快的',
+          subtitle: '任意节点（手动/订阅）都可勾选放入，负责第一跳连接',
           poolKey: 'entryPoolIds',
           query: entryQuery,
           onChangeQuery: setEntryQuery,
@@ -314,7 +314,7 @@ export function RelayPoolPage({
 
         {renderPoolCard({
           title: '落地跳板池（出口）',
-          subtitle: '建议放入自建 VPS 或稳定落地节点，自动避开故障节点',
+          subtitle: '任意节点（手动/订阅）都可勾选放入，负责最终出口 IP',
           poolKey: 'exitPoolIds',
           query: exitQuery,
           onChangeQuery: setExitQuery,
@@ -324,20 +324,21 @@ export function RelayPoolPage({
           healthyCount: resolved.exit.healthyNodes.length,
           selectedCount: resolved.exit.selectedNodes.length,
           usedFallback: resolved.exit.usedFallback,
-          quickPrimaryLabel: '全选自定义',
+          quickPrimaryLabel: '全选手动',
           quickPrimaryIds: customNodes.map((n) => n.id),
         })}
       </div>
 
       {/* Lightweight dynamic screening & resource controls */}
       <section className="surface-panel p-5 space-y-4">
-        <div>
+        <div className="flex items-center gap-1.5">
           <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
             自动筛选与资源优化
           </h3>
-          <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
-            限制后台探测频率与生效节点上限，减少内存、CPU 和测速流量占用。
-          </p>
+          <HelpTip
+            align="left"
+            text="限制后台探测频率与生效节点上限，减少内存、CPU 和测速流量占用。"
+          />
         </div>
 
         <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4 text-xs">
@@ -376,7 +377,7 @@ export function RelayPoolPage({
           </label>
 
           <label className="flex items-center justify-between gap-3 py-2 border-b border-slate-100 dark:border-slate-800/70 cursor-pointer">
-            <span className="text-slate-700 dark:text-slate-300">新导入订阅自动进前置池</span>
+            <span className="text-slate-700 dark:text-slate-300">默认将新订阅加入前置池</span>
             <input
               type="checkbox"
               checked={pool.autoIncludeSubs}
@@ -388,7 +389,7 @@ export function RelayPoolPage({
           </label>
 
           <label className="flex items-center justify-between gap-3 py-2 border-b border-slate-100 dark:border-slate-800/70 cursor-pointer">
-            <span className="text-slate-700 dark:text-slate-300">新增自定义节点自动进落地池</span>
+            <span className="text-slate-700 dark:text-slate-300">默认将手动节点加入落地池</span>
             <input
               type="checkbox"
               checked={pool.autoIncludeCustom}

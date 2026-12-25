@@ -1,6 +1,7 @@
 import { useMemo, useRef, useState } from 'react';
 import { Download, ExternalLink, RefreshCw, Search, Trash2, Upload } from 'lucide-react';
 import { ClientSettings, LogEntry, LogLevel } from '../types/proxy';
+import { HelpTip } from './HelpTip';
 
 declare const __APP_VERSION__: string;
 const CURRENT_APP_VERSION =
@@ -211,13 +212,14 @@ export function SettingsLogsPage({
       {/* Client Settings */}
       <section className="rounded-xl bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 p-5 space-y-5">
         <div className="flex flex-wrap items-center justify-between gap-3">
-          <div>
+          <div className="flex items-center gap-1.5">
             <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
               客户端与内核参数
             </h2>
-            <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
-              适配 Windows (WinTUN) 与 macOS (utun) 的系统代理、TUN 虚拟网卡与探测配置。
-            </p>
+            <HelpTip
+              align="left"
+              text="适配 Windows (WinTUN) 与 macOS (utun) 的系统代理、TUN 虚拟网卡与探测配置。"
+            />
           </div>
           <div className="flex flex-wrap items-center gap-2">
             <input
@@ -339,8 +341,9 @@ export function SettingsLogsPage({
           </div>
 
           <div>
-            <label className="block text-xs text-slate-500 dark:text-slate-400 mb-1.5">
-              本机代理监听端口 (HTTP / SOCKS5)
+            <label className="flex items-center gap-1.5 text-xs text-slate-500 dark:text-slate-400 mb-1.5">
+              <span>本机代理监听端口 (HTTP / SOCKS5)</span>
+              <HelpTip text={`供本机软件连接 127.0.0.1:${settings.mixedPort} 使用，与远程节点端口无关。`} />
             </label>
             <input
               type="number"
@@ -350,9 +353,6 @@ export function SettingsLogsPage({
               }
               className="w-full px-3 py-2 text-xs font-mono rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-[#0B0F17] text-slate-900 dark:text-slate-100"
             />
-            <p className="mt-1 text-[11px] text-slate-500 dark:text-slate-400">
-              供本机软件连接 127.0.0.1:{settings.mixedPort} 使用；与远程节点端口无关。
-            </p>
           </div>
 
           <div>
@@ -424,9 +424,10 @@ export function SettingsLogsPage({
               className="accent-blue-600"
             />
             <span>启用 TUN 全局接管</span>
-            <span className="text-[11px] text-amber-600 dark:text-amber-400">
-              （需管理员权限，普通运行请关闭并改用系统代理）
-            </span>
+            <HelpTip
+              variant="warn"
+              text="需管理员权限，普通运行请关闭并改用系统代理。"
+            />
           </label>
           <label className="inline-flex items-center gap-2 cursor-pointer">
             <input
@@ -461,13 +462,18 @@ export function SettingsLogsPage({
         <div className="pt-4 border-t border-slate-100 dark:border-white/[0.06] space-y-3">
           <div className="flex flex-wrap items-center justify-between gap-3">
             <div className="space-y-0.5 min-w-0">
-              <div className="text-xs font-medium text-slate-900 dark:text-slate-100">
-                版本更新检查（免私钥 · GitHub Releases）
+              <div className="text-xs font-medium text-slate-900 dark:text-slate-100 flex items-center gap-1.5">
+                <span>版本更新检查</span>
+                <HelpTip
+                  align="left"
+                  text={`当前版本 v${CURRENT_APP_VERSION} · 免私钥，直接查询 GitHub Releases 最新版本并跳转下载。`}
+                />
               </div>
-              <div className="text-[11.5px] text-slate-500 dark:text-slate-400">
-                {updateStatus ||
-                  `当前版本 v${CURRENT_APP_VERSION} · 无需配置签名私钥，直接查询 GitHub Releases 最新版本并跳转下载。`}
-              </div>
+              {updateStatus && (
+                <div className="text-[11.5px] text-slate-500 dark:text-slate-400">
+                  {updateStatus}
+                </div>
+              )}
             </div>
 
             <div className="flex items-center gap-2 shrink-0">
@@ -549,13 +555,14 @@ export function SettingsLogsPage({
       {/* Event & Failover Logs */}
       <section className="rounded-xl bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 p-5 space-y-4">
         <div className="flex flex-wrap items-center justify-between gap-3">
-          <div>
+          <div className="flex items-center gap-1.5">
             <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
               运行与故障转移日志
             </h3>
-            <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
-              记录 sing-box 核心事件、前置探测超时与自动切换轨迹。
-            </p>
+            <HelpTip
+              align="left"
+              text="记录 sing-box 核心事件、前置探测超时与自动切换轨迹。"
+            />
           </div>
 
           <div className="flex flex-wrap items-center gap-2">

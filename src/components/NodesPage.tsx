@@ -33,6 +33,7 @@ import {
 } from '../utils/parser';
 import { fetchSubscriptionWithHeaders } from '../utils/subscriptionFetch';
 import { isUnprobedNode } from '../utils/demoDetect';
+import { HelpTip } from './HelpTip';
 
 interface NodesPageProps {
   nodes: ProxyNode[];
@@ -491,13 +492,14 @@ export function NodesPage({
       {/* Subscription Sources */}
       <section className="space-y-3">
         <div className="flex flex-wrap items-center justify-between gap-3">
-          <div>
+          <div className="flex items-center gap-1.5">
             <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
               订阅源管理
             </h2>
-            <p className="text-xs text-slate-500 dark:text-slate-400">
-              支持一键解析 VLESS、VMess、Trojan、SS-2022、Hysteria2、TUIC、Base64 与 sing-box JSON。
-            </p>
+            <HelpTip
+              align="left"
+              text="支持解析 VLESS、VMess、Trojan、SS-2022、Hysteria2、TUIC、Base64、Clash YAML 与 sing-box JSON。"
+            />
           </div>
           <div className="flex flex-wrap items-center gap-2 shrink-0">
             <input
@@ -630,8 +632,9 @@ export function NodesPage({
                     </div>
                   </div>
                 ) : (
-                  <div className="text-[11px] text-slate-500 dark:text-slate-400 leading-relaxed">
-                    未获取到流量套餐信息（未读取到 <span className="font-mono">Subscription-Userinfo</span> 响应头）。点击右上角「编辑」可粘贴响应头核对，或在桌面端点击刷新同步。
+                  <div className="text-[11px] text-slate-500 dark:text-slate-400 flex items-center gap-1.5">
+                    <span>未获取到流量信息</span>
+                    <HelpTip text="未读取到 Subscription-Userinfo 响应头。可点击右上角编辑手动核对，或在桌面端点击刷新同步。" />
                   </div>
                 )}
               </div>
@@ -648,8 +651,8 @@ export function NodesPage({
             {(
               [
                 { id: 'all', label: `全部节点 (${nodes.length})` },
-                { id: 'custom', label: `自定义节点 · 落地 (${customNodesCount})` },
-                { id: 'subscription', label: `订阅节点 · 跳板 (${subNodesCount})` },
+                { id: 'custom', label: `手动添加 (${customNodesCount})` },
+                { id: 'subscription', label: `订阅导入 (${subNodesCount})` },
               ] as const
             ).map((tab) => (
               <button
@@ -666,9 +669,6 @@ export function NodesPage({
               </button>
             ))}
           </div>
-          <span className="text-[11px] text-slate-500 dark:text-slate-400">
-            建议：订阅节点做前置跳板池，自定义 VPS 做落地出口
-          </span>
         </div>
 
         <div className="flex flex-wrap items-center justify-between gap-3">
@@ -770,8 +770,8 @@ export function NodesPage({
                             }
                           >
                             {node.subscriptionId
-                              ? `订阅 · ${subNameMap.get(node.subscriptionId) || '机场'}`
-                              : '自定义'}
+                              ? `订阅 · ${subNameMap.get(node.subscriptionId) || '外部'}`
+                              : '手动添加'}
                           </span>
                           <span>·</span>
                           <span>
@@ -923,40 +923,69 @@ export function NodesPage({
               </div>
 
               <div>
-                <label className="block text-xs text-slate-500 dark:text-slate-400 mb-1">
-                  或直接粘贴分享链接 / Base64 / Clash YAML / sing-box JSON / <span className="font-mono">curl -i</span> 完整输出
+                <label className="flex items-center gap-1.5 text-xs text-slate-500 dark:text-slate-400 mb-1">
+                  <span>粘贴订阅内容（可选）</span>
+                  <HelpTip
+                    align="left"
+                    text="支持分享链接、Base64、Clash YAML、sing-box JSON 或含响应头的 curl -i 完整输出。"
+                  />
                 </label>
                 <textarea
                   rows={5}
                   value={subPayload}
                   onChange={(e) => setSubPayload(e.target.value)}
-                  placeholder="支持 vless://, vmess://, trojan://, ss://, hysteria2://, tuic://, Base64, Clash YAML, sing-box JSON 或含响应头的 curl -i 输出..."
+                  placeholder="留空则直接拉取上方订阅 URL..."
                   className="w-full px-3 py-2 text-xs font-mono rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-[#0B0F17] text-slate-900 dark:text-slate-100"
                 />
               </div>
 
               <div>
-                <label className="block text-xs text-slate-500 dark:text-slate-400 mb-1">
-                  Subscription-Userinfo 响应头（可选，留空自动从响应头读取，不再伪造 200G）
+                <label className="flex items-center gap-1.5 text-xs text-slate-500 dark:text-slate-400 mb-1">
+                  <span>Subscription-Userinfo（可选）</span>
+                  <HelpTip
+                    align="left"
+                    text="留空自动从响应头读取，格式如 upload=0; download=0; total=107374182400; expire=1767225600。"
+                  />
                 </label>
                 <input
                   type="text"
                   value={subUserinfoInput}
                   onChange={(e) => setSubUserinfoInput(e.target.value)}
-                  placeholder="如：upload=1048576; download=2097152; total=107374182400; expire=1767225600"
+                  placeholder="upload=...; download=...; total=...; expire=..."
                   className="w-full px-3 py-2 text-xs font-mono rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-[#0B0F17] text-slate-900 dark:text-slate-100"
                 />
               </div>
 
-              <label className="flex items-center gap-2 text-[11.5px] text-slate-600 dark:text-slate-300 cursor-pointer">
-                <input
-                  type="checkbox"
-                  checked={allowInsecure}
-                  onChange={(e) => setAllowInsecure(e.target.checked)}
-                  className="accent-blue-600"
-                />
-                <span>允许跳过 HTTPS 证书校验（桌面端拉取纯 IP 或自签名证书订阅时勾选）</span>
-              </label>
+              <div className="space-y-2">
+                <div className="flex items-center gap-2 text-[11.5px] text-slate-600 dark:text-slate-300">
+                  <label className="inline-flex items-center gap-2 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={allowInsecure}
+                      onChange={(e) => setAllowInsecure(e.target.checked)}
+                      className="accent-blue-600"
+                    />
+                    <span>跳过 HTTPS 证书校验</span>
+                  </label>
+                  <HelpTip
+                    variant="warn"
+                    text="桌面端拉取纯 IP 或自签名证书的 HTTPS 订阅链接时建议勾选。"
+                  />
+                </div>
+                {/^https:\/\/\d{1,3}(\.\d{1,3}){3}([:/]|$)/i.test(subUrl.trim()) &&
+                  !allowInsecure && (
+                    <div className="flex items-center justify-between gap-2 rounded-lg bg-amber-500/10 border border-amber-500/25 px-3 py-2 text-[11.5px] text-amber-700 dark:text-amber-300">
+                      <span>检测到纯 IP HTTPS 订阅链接，若拉取报错请开启证书跳过。</span>
+                      <button
+                        type="button"
+                        onClick={() => setAllowInsecure(true)}
+                        className="shrink-0 font-medium underline hover:opacity-80 whitespace-nowrap"
+                      >
+                        一键开启
+                      </button>
+                    </div>
+                  )}
+              </div>
 
               <div className="space-y-2">
                 <div className="text-[11px] text-slate-500 dark:text-slate-400">

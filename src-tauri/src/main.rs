@@ -281,15 +281,21 @@ impl SingBoxRuntime {
         }
     }
 
-    async fn stop(&mut self) {
+    fn clear_proxy_if_enabled(&mut self) {
+        if self.system_proxy_enabled {
+            clear_os_system_proxy();
+            self.system_proxy_enabled = false;
+        }
+    }
+
+    async fn stop(&mut self, clear_proxy: bool) {
         if let Some(mut child) = self.child.take() {
             let _ = child.kill().await;
             let _ = child.wait().await;
         }
         self.active_pid.store(0, Ordering::SeqCst);
-        if self.system_proxy_enabled {
-            clear_os_system_proxy();
-            self.system_proxy_enabled = false;
+        if clear_proxy {
+            self.clear_proxy_if_enabled();
         }
         self.mixed_port = None;
     }
@@ -300,6 +306,9 @@ impl SingBoxRuntime {
                 Ok(None) => return true,
                 _ => {
                     self.child = None;
+                    self.active_pid.store(0, Ordering::SeqCst);
+                    self.clear_proxy_if_enabled();
+                    self.mixed_port = None;
                     return false;
                 }
             }
@@ -315,12 +324,13 @@ impl SingBoxRuntime {
         mixed_port: u16,
         enable_system_proxy: bool,
     ) -> Result<(), String> {
-        self.stop().await;
+        self.stop(!enable_system_proxy).await;
         ensure_executable(binary);
 
-        tokio::fs::write(config_path, config_json)
-            .await
-            .map_err(|e| format!("写入配置文件失败：{e}"))?;
+        if let Err(e) = tokio::fs::write(config_path, config_json).await {
+            self.clear_proxy_if_enabled();
+            return Err(format!("写入配置文件失败：{e}"));
+        }
 
         let mut cmd = Command::new(binary);
         if let Some(config_dir) = config_path.parent() {
@@ -334,9 +344,13 @@ impl SingBoxRuntime {
         #[cfg(target_os = "windows")]
         cmd.creation_flags(CREATE_NO_WINDOW);
 
-        let mut child = cmd
-            .spawn()
-            .map_err(|e| format!("无法启动 {}：{e}", binary.display()))?;
+        let mut child = match cmd.spawn() {
+            Ok(c) => c,
+            Err(e) => {
+                self.clear_proxy_if_enabled();
+                return Err(format!("无法启动 {}：{e}", binary.display()));
+            }
+        };
         if let Some(pid) = child.id() {
             self.active_pid.store(pid, Ordering::SeqCst);
         }
@@ -377,6 +391,7 @@ impl SingBoxRuntime {
         tokio::time::sleep(Duration::from_millis(600)).await;
         if let Ok(Some(status)) = child.try_wait() {
             self.active_pid.store(0, Ordering::SeqCst);
+            self.clear_proxy_if_enabled();
             tokio::time::sleep(Duration::from_millis(60)).await;
             let detail = self.recent_logs.read().await.join("\n").trim().to_string();
             if detail.is_empty() {
@@ -390,6 +405,7 @@ impl SingBoxRuntime {
                 let _ = child.kill().await;
                 let _ = child.wait().await;
                 self.active_pid.store(0, Ordering::SeqCst);
+                self.clear_proxy_if_enabled();
                 return Err(err);
             }
             self.system_proxy_enabled = true;
@@ -619,7 +635,7 @@ async fn apply_chain_config(
 
 #[tauri::command]
 async fn disconnect_core(state: State<'_, AppState>) -> Result<(), String> {
-    state.runtime.write().await.stop().await;
+    state.runtime.write().await.stop(true).await;
     Ok(())
 }
 

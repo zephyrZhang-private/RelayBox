@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import {
   AlertTriangle,
   ArrowDown,
@@ -20,6 +20,7 @@ import {
 } from '../types/proxy';
 import { ENCRYPTION_LABELS, PROTOCOL_LABELS, ROLE_LABELS, formatLatency } from '../utils/format';
 import { resolveRelayPool } from '../utils/relayPool';
+import { HelpTip } from './HelpTip';
 
 interface ChainBuilderPageProps {
   chains: ProxyChain[];
@@ -67,6 +68,10 @@ export function ChainBuilderPage({
   const [newRuleAction, setNewRuleAction] = useState<RouteRule['action']>('chain');
   const [newRuleTarget, setNewRuleTarget] = useState(activeChainId);
   const [showAdvancedFailover, setShowAdvancedFailover] = useState(false);
+
+  useEffect(() => {
+    setEditingChainId(activeChainId);
+  }, [activeChainId]);
 
   const customNodes = nodes.filter((n) => !n.subscriptionId);
   const subNodes = nodes.filter((n) => Boolean(n.subscriptionId));
@@ -248,12 +253,16 @@ export function ChainBuilderPage({
   const handleSubmitRule = (e: React.FormEvent) => {
     e.preventDefault();
     if (!newRulePattern.trim()) return;
+    const validTarget =
+      newRuleTarget && chains.some((c) => c.id === newRuleTarget)
+        ? newRuleTarget
+        : chain.id;
     onAddRule({
       name: newRuleName.trim() || `${newRuleType}: ${newRulePattern.trim().slice(0, 18)}`,
       matchType: newRuleType,
       pattern: newRulePattern.trim(),
       action: newRuleAction,
-      targetChainId: newRuleAction === 'chain' ? newRuleTarget : undefined,
+      targetChainId: newRuleAction === 'chain' ? validTarget : undefined,
       enabled: true,
     });
     setNewRuleName('');
@@ -403,13 +412,14 @@ export function ChainBuilderPage({
           {/* 1-Click Smart Relay Builder (only shown in manual hop mode) */}
           {!usingPool && customNodes.length > 0 && subNodes.length > 0 && (
             <div className="rounded-lg bg-blue-600/8 dark:bg-blue-500/10 border border-blue-500/25 px-4 py-3 flex flex-wrap items-center justify-between gap-3">
-              <div className="space-y-0.5 min-w-0">
+              <div className="flex items-center gap-1.5 min-w-0">
                 <div className="text-xs font-medium text-blue-700 dark:text-blue-300">
-                  快捷组链：订阅节点自动跳板 → 自定义 VPS 落地
+                  快捷组链
                 </div>
-                <div className="text-[11px] text-slate-600 dark:text-slate-400">
-                  自动将全部 {subNodes.length} 个订阅节点放入前置测速池（哪个快走哪个），无需逐个勾选
-                </div>
+                <HelpTip
+                  align="left"
+                  text={`将全部 ${subNodes.length} 个订阅节点放入前置测速池（哪个快走哪个），搭配选定落地节点。`}
+                />
               </div>
               <div className="flex flex-wrap items-center gap-2 shrink-0">
                 <select
@@ -638,7 +648,7 @@ export function ChainBuilderPage({
                         className="w-full px-2.5 py-2 text-xs rounded-md border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#141B29] text-slate-900 dark:text-slate-100"
                       >
                         {customNodes.length > 0 && (
-                          <optgroup label="自定义节点（适合落地）">
+                          <optgroup label="手动添加节点">
                             {customNodes.map((n) => (
                               <option key={n.id} value={n.id}>
                                 {n.name} ({PROTOCOL_LABELS[n.protocol]} · {formatLatency(n.latencyMs)})
@@ -647,7 +657,7 @@ export function ChainBuilderPage({
                           </optgroup>
                         )}
                         {subNodes.length > 0 && (
-                          <optgroup label="订阅节点（适合前置跳板）">
+                          <optgroup label="订阅导入节点">
                             {subNodes.map((n) => (
                               <option key={n.id} value={n.id}>
                                 {n.name} ({PROTOCOL_LABELS[n.protocol]} · {formatLatency(n.latencyMs)})
@@ -659,24 +669,27 @@ export function ChainBuilderPage({
                     </div>
 
                     <div className="md:col-span-3 flex items-end gap-4 pb-2 text-xs text-slate-600 dark:text-slate-300">
-                      <label
-                        title="仅当服务端开启了 sing-box h2mux 时勾选；绝大多数节点/机场请保持关闭，否则会握手断开"
-                        className="inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
-                      >
-                        <input
-                          type="checkbox"
-                          checked={hop.multiplex}
-                          onChange={(e) =>
-                            updateHops(
-                              chain.hops.map((h) =>
-                                h.id === hop.id ? { ...h, multiplex: e.target.checked } : h,
-                              ),
-                            )
-                          }
-                          className="rounded border-slate-300 dark:border-slate-600 accent-blue-600"
+                      <div className="inline-flex items-center gap-1 whitespace-nowrap">
+                        <label className="inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap">
+                          <input
+                            type="checkbox"
+                            checked={hop.multiplex}
+                            onChange={(e) =>
+                              updateHops(
+                                chain.hops.map((h) =>
+                                  h.id === hop.id ? { ...h, multiplex: e.target.checked } : h,
+                                ),
+                              )
+                            }
+                            className="rounded border-slate-300 dark:border-slate-600 accent-blue-600"
+                          />
+                          <span>Mux 复用</span>
+                        </label>
+                        <HelpTip
+                          variant="warn"
+                          text="仅当服务端开启了 sing-box h2mux 时勾选；绝大多数节点请保持关闭，否则会握手断开。"
                         />
-                        <span>Mux 复用</span>
-                      </label>
+                      </div>
                       <label className="inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap">
                         <input
                           type="checkbox"
@@ -827,13 +840,11 @@ export function ChainBuilderPage({
         {showAdvancedFailover && (
         <section className="xl:col-span-4 rounded-xl bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 p-5 space-y-4">
           <div className="flex items-center justify-between">
-            <div>
+            <div className="flex items-center gap-1.5">
               <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
                 自动故障转移策略
               </h3>
-              <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
-                仅在多跳或有备用节点时生效
-              </p>
+              <HelpTip align="left" text="仅在多跳或有备用节点时生效。" />
             </div>
             <label className="relative inline-flex items-center cursor-pointer shrink-0">
               <input
@@ -970,17 +981,20 @@ export function ChainBuilderPage({
       {/* Split Routing Rules */}
       <section className="surface-panel p-5 space-y-4">
         <div className="flex flex-wrap items-start justify-between gap-4">
-          <div>
+          <div className="flex items-center gap-1.5">
             <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
               分流路由规则
             </h3>
-            <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
-              {routingMode === 'selected'
-                ? '当前为「仅指定站点走代理」：只有下方命中代理链的域名/进程会走代理，其余流量与 DNS 全部走系统默认直连（route.final = direct）。'
-                : routingMode === 'bypass-cn'
-                  ? '当前为「绕过国内」：国内站点与 IP 直连，其余境外流量默认走当前主代理链。'
-                  : '当前为「全局代理」：除拦截规则外，所有流量均强制经由当前主代理链转发。'}
-            </p>
+            <HelpTip
+              align="left"
+              text={
+                routingMode === 'selected'
+                  ? '仅指定站点走代理：只有命中代理链规则的流量走代理，其余直连。'
+                  : routingMode === 'bypass-cn'
+                    ? '绕过国内：国内站点与 IP 直连，其余境外流量默认走当前主代理链。'
+                    : '全局代理：除拦截规则外，所有流量均强制走当前主代理链。'
+              }
+            />
           </div>
 
           <div className="flex items-center gap-1 p-1 rounded-lg bg-slate-100 dark:bg-white/[0.05] shrink-0">

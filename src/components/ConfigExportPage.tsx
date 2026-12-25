@@ -8,6 +8,7 @@ import {
   RouteRule,
 } from '../types/proxy';
 import { generateRustTemplates, generateSingboxConfig } from '../utils/singboxGenerator';
+import { HelpTip } from './HelpTip';
 
 interface ConfigExportPageProps {
   activeChain: ProxyChain | null;
@@ -223,36 +224,34 @@ export function ConfigExportPage({
             <div className="text-[11px] font-medium text-blue-600 dark:text-blue-400">
               01 · 同步到 GitHub
             </div>
-            <div className="mt-1 text-sm font-semibold text-slate-900 dark:text-slate-100">
-              仓库已内置 Tauri v2 脚手架
+            <div className="mt-1 text-sm font-semibold text-slate-900 dark:text-slate-100 flex items-center gap-1.5">
+              <span>仓库已内置 Tauri v2 脚手架</span>
+              <HelpTip
+                align="left"
+                text="项目根目录已包含 src-tauri/ 与 .github/workflows/release.yml，推送到你的 GitHub 仓库即可触发云端构建。"
+              />
             </div>
-            <p className="mt-1 text-xs text-slate-500 dark:text-slate-400 leading-relaxed">
-              项目根目录已包含 <span className="font-mono text-slate-700 dark:text-slate-300">src-tauri/</span> 与{' '}
-              <span className="font-mono text-slate-700 dark:text-slate-300">.github/workflows/release.yml</span>
-              ，推送到你的 GitHub 仓库即可触发云端构建。
-            </p>
           </div>
           <div>
             <div className="text-[11px] font-medium text-blue-600 dark:text-blue-400">
               02 · 触发 Windows 构建
             </div>
-            <div className="mt-1 text-sm font-semibold text-slate-900 dark:text-slate-100">
-              打标签 v0.1.0 或手动运行 Actions
+            <div className="mt-1 text-sm font-semibold text-slate-900 dark:text-slate-100 flex items-center gap-1.5">
+              <span>打标签或手动运行 Actions</span>
+              <HelpTip text="在 GitHub 仓库点击 Actions → Release Desktop → Run workflow，约 8–12 分钟自动生成 Windows .exe / .msi 与 macOS .dmg。" />
             </div>
-            <p className="mt-1 text-xs text-slate-500 dark:text-slate-400 leading-relaxed">
-              在 GitHub 仓库点击 Actions → <span className="font-mono text-slate-700 dark:text-slate-300">Release Desktop</span> → Run workflow，约 8–12 分钟即可自动生成 Windows <span className="font-mono">.exe / .msi</span> 与 macOS <span className="font-mono">.dmg</span>。
-            </p>
           </div>
           <div>
             <div className="text-[11px] font-medium text-blue-600 dark:text-blue-400">
               03 · 内置内核开箱即用
             </div>
-            <div className="mt-1 text-sm font-semibold text-slate-900 dark:text-slate-100">
-              Actions 自动打包 sing-box
+            <div className="mt-1 text-sm font-semibold text-slate-900 dark:text-slate-100 flex items-center gap-1.5">
+              <span>Actions 自动打包 sing-box</span>
+              <HelpTip
+                align="right"
+                text="工作流已自动下载并内置 sing-box v1.11.15，安装后无需手动下载内核。点击「连接」即自动启动内核并开关系统代理。"
+              />
             </div>
-            <p className="mt-1 text-xs text-slate-500 dark:text-slate-400 leading-relaxed">
-              工作流已自动下载并内置 <span className="font-mono text-slate-700 dark:text-slate-300">sing-box v1.11.15</span>，安装后无需手动下载内核。点击「连接」即自动启动内核并开关系统代理。
-            </p>
           </div>
         </div>
       </div>

@@ -26,11 +26,13 @@ function buildNodeOutbound(
     base.detour = detourTag;
   }
 
+  // Never use sub-second timeouts: real 2-hop TLS handshakes take ~0.7–1.2s+ and spike under load.
+  const minTimeoutMs = detourTag ? 10000 : 5000;
   if (connectTimeoutMs && connectTimeoutMs > 0) {
-    const clampedMs = Math.max(1000, Math.min(5000, Math.round(connectTimeoutMs)));
-    base.connect_timeout = `${clampedMs}ms`;
+    const safeMs = Math.max(minTimeoutMs, Math.min(15000, Math.round(connectTimeoutMs)));
+    base.connect_timeout = `${safeMs}ms`;
   } else {
-    base.connect_timeout = '5s';
+    base.connect_timeout = `${minTimeoutMs}ms`;
   }
 
   switch (node.protocol) {
@@ -274,10 +276,10 @@ export function generateSingboxConfig(
         return layerTags[0];
       }
       const groupTag = allocUniqueTag(`${chain.id}-pool-${layerLabel}-auto`, layerLabel);
-      // Keep urltest probe interval gentle (>= 10s) and idle_timeout=5m to save CPU, sockets & traffic
+      // Calm interval + high tolerance + never kill existing streams so long conversations stay intact
       const poolIntervalSec = Math.max(
-        10,
-        Math.round(relayPool?.probeIntervalSec ? Math.min(relayPool.probeIntervalSec, 60) : 30),
+        60,
+        Math.round(relayPool?.probeIntervalSec || 60),
       );
       outbounds.push({
         type: 'urltest',
@@ -285,9 +287,9 @@ export function generateSingboxConfig(
         outbounds: layerTags,
         url: settings.probeUrl,
         interval: `${poolIntervalSec}s`,
-        tolerance: chain.failover.preferLowJitter ? 50 : 25,
+        tolerance: chain.failover.preferLowJitter ? 150 : 100,
         idle_timeout: '5m',
-        interrupt_exist_connections: true,
+        interrupt_exist_connections: false,
       });
       addedTags.add(groupTag);
       return groupTag;
@@ -347,11 +349,11 @@ export function generateSingboxConfig(
         candidateTags.push(cTag);
       });
 
-      // Wrap multi-candidate hops in a fast-switching urltest group
+      // Wrap multi-candidate hops in a stable urltest group that preserves existing long connections
       if (candidateTags.length > 1 && chain.failover.enabled) {
         const urltestTag = allocUniqueTag(`${chain.id}-hop${idx + 1}-auto`, `h${idx + 1}`);
-        const intervalSec = Math.max(3, Math.round(chain.failover.probeIntervalSec || 10));
-        const toleranceMs = chain.failover.preferLowJitter ? 30 : 10;
+        const intervalSec = Math.max(30, Math.round(chain.failover.probeIntervalSec || 30));
+        const toleranceMs = chain.failover.preferLowJitter ? 150 : 100;
         outbounds.push({
           type: 'urltest',
           tag: urltestTag,
@@ -360,7 +362,7 @@ export function generateSingboxConfig(
           interval: `${intervalSec}s`,
           tolerance: toleranceMs,
           idle_timeout: '5m',
-          interrupt_exist_connections: true,
+          interrupt_exist_connections: false,
         });
         addedTags.add(urltestTag);
         previousTag = urltestTag;
@@ -445,6 +447,8 @@ export function generateSingboxConfig(
     return tag;
   };
 
+  const activeChainOutbound = addedTags.has(activeChain.id) ? activeChain.id : 'direct';
+
   rules
     .filter((r) => r.enabled)
     .forEach((r) => {
@@ -470,7 +474,7 @@ export function generateSingboxConfig(
             ? 'block'
             : r.targetChainId && addedTags.has(r.targetChainId)
               ? r.targetChainId
-              : activeChain.id;
+              : activeChainOutbound;
 
       // sing-box 1.11+ deprecates legacy geosite/geoip DBs; convert to built-in rules or .srs rule_set
       if (r.matchType === 'geoip') {
@@ -511,14 +515,17 @@ export function generateSingboxConfig(
         outbound,
       });
 
-      if (
-        routingMode === 'selected' &&
-        r.action === 'chain' &&
-        r.matchType === 'domain_suffix'
-      ) {
+      const isDomainRule = r.matchType === 'domain_suffix';
+      if (routingMode === 'selected' && r.action === 'chain' && isDomainRule) {
         remoteDnsRules.push({
-          domain_suffix: values.length === 1 ? values[0] : values,
+          [r.matchType]: values.length === 1 ? values[0] : values,
           server: 'dns-remote',
+        });
+      }
+      if (routingMode === 'bypass-cn' && r.action === 'direct' && isDomainRule) {
+        remoteDnsRules.push({
+          [r.matchType]: values.length === 1 ? values[0] : values,
+          server: 'dns-direct',
         });
       }
     });
@@ -542,9 +549,14 @@ export function generateSingboxConfig(
   // Guarantee built-in CN + private direct bypass rules whenever routingMode is 'bypass-cn',
   // even if the user previously deleted the default CN rule rows.
   if (routingMode === 'bypass-cn') {
-    const hasPrivateIp = singboxRules.some((r) => r.ip_is_private === true);
+    const hasPrivateIp = singboxRules.some(
+      (r) => r.ip_is_private === true && r.outbound === 'direct',
+    );
     const hasLocalSuffix = singboxRules.some(
-      (r) => Array.isArray(r.domain_suffix) && r.domain_suffix.includes('local'),
+      (r) =>
+        Array.isArray(r.domain_suffix) &&
+        r.domain_suffix.includes('local') &&
+        r.outbound === 'direct',
     );
     const hasCnSuffix = singboxRules.some(
       (r) =>
@@ -554,13 +566,15 @@ export function generateSingboxConfig(
     );
     const hasGeositeCn = singboxRules.some(
       (r) =>
-        r.rule_set === 'geosite-cn' ||
-        (Array.isArray(r.rule_set) && r.rule_set.includes('geosite-cn')),
+        (r.rule_set === 'geosite-cn' ||
+          (Array.isArray(r.rule_set) && r.rule_set.includes('geosite-cn'))) &&
+        r.outbound === 'direct',
     );
     const hasGeoipCn = singboxRules.some(
       (r) =>
-        r.rule_set === 'geoip-cn' ||
-        (Array.isArray(r.rule_set) && r.rule_set.includes('geoip-cn')),
+        (r.rule_set === 'geoip-cn' ||
+          (Array.isArray(r.rule_set) && r.rule_set.includes('geoip-cn'))) &&
+        r.outbound === 'direct',
     );
     if (!hasLocalSuffix || !hasCnSuffix) {
       singboxRules.unshift({
@@ -585,13 +599,14 @@ export function generateSingboxConfig(
     }
   }
 
-  const routeFinal = routingMode === 'selected' ? 'direct' : activeChain.id;
+  const routeFinal = routingMode === 'selected' ? 'direct' : activeChainOutbound;
   const dnsFinal = routingMode === 'selected' ? 'dns-direct' : 'dns-remote';
   const baseDnsRules =
     routingMode === 'selected'
       ? remoteDnsRules
       : routingMode === 'bypass-cn'
         ? [
+            ...remoteDnsRules,
             { domain_suffix: ['cn', 'local', 'localhost', 'lan'], server: 'dns-direct' },
             { rule_set: registerRuleSet('geosite', 'cn'), server: 'dns-direct' },
           ]
@@ -601,6 +616,7 @@ export function generateSingboxConfig(
   const dnsAddressNeedsResolver = (addr: string): boolean => {
     const trimmed = addr.trim();
     if (!trimmed || trimmed === 'local' || trimmed === 'dhcp://auto') return false;
+    if (isIpLiteral(trimmed)) return false;
     try {
       if (trimmed.includes('://')) {
         const u = new URL(trimmed);
