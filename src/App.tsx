@@ -710,7 +710,9 @@ export default function App() {
         return { results, usedFallback: false, fallbackSkippedUdp: 0 };
       }
 
-      const probeCfg = generateProbeSingboxConfig(targetNodes);
+      const probeCfg = generateProbeSingboxConfig(targetNodes, {
+        autoDetectInterface: settings.tunEnabled,
+      });
       probeCfg.skipped.forEach((s) => {
         results.set(s.nodeId, {
           node_id: s.nodeId,
@@ -781,7 +783,7 @@ export default function App() {
         return { results, usedFallback: true, fallbackSkippedUdp };
       }
     },
-    [settings.probeUrl],
+    [settings.probeUrl, settings.tunEnabled],
   );
 
   const handleProbeNode = useCallback(
@@ -1107,6 +1109,15 @@ export default function App() {
       const fallbackNote = usedFallback
         ? `（旧版桌面端回退 TCP${fallbackSkippedUdp > 0 ? `，跳过 ${fallbackSkippedUdp} 个 UDP 节点` : ''}）`
         : '';
+      const firstErr = failureDetails[0] || '';
+      let mainReasonHint = '';
+      if (failCount > 0 && firstErr) {
+        if (/x509|certificate/i.test(firstErr)) mainReasonHint = '证书校验未通过';
+        else if (/deadline|timeout|timed out/i.test(firstErr)) mainReasonHint = '探测超时';
+        else if (/no such host|lookup/i.test(firstErr)) mainReasonHint = '域名解析失败';
+        else if (/refused/i.test(firstErr)) mainReasonHint = '端口拒绝连接';
+        else if (/eof|reset/i.test(firstErr)) mainReasonHint = '握手被断开';
+      }
       const detailLines = [
         `探测地址：${settings.probeUrl} · 超时 8000ms · 并发 ${concurrency}`,
         ...failureDetails,
@@ -1115,12 +1126,14 @@ export default function App() {
         detailLines.push(`… 其余 ${failCount - failureDetails.length} 个失败节点可在节点列表悬停查看`);
       }
       pushLog(
-        failCount > 0 && okCount <= 1 ? 'warn' : 'info',
+        failCount > 0 && okCount <= 2 ? 'warn' : 'info',
         'chain::probe',
-        `批量延迟测试完成：${okCount} 个可用，${failCount} 个不可用${fallbackNote}`,
+        `批量延迟测试完成：${okCount} 个可用，${failCount} 个不可用${fallbackNote}${mainReasonHint ? ` · ${mainReasonHint}` : ''}`,
         detailLines.join('\n'),
       );
-      notify(`延迟测试完成：${okCount} 个可用，${failCount} 个不可用${fallbackNote}`);
+      notify(
+        `延迟测试完成：${okCount} 个可用，${failCount} 个不可用${mainReasonHint ? `（主因：${mainReasonHint}，详见日志）` : ''}${fallbackNote}`,
+      );
     } finally {
       setProbingAll(false);
     }

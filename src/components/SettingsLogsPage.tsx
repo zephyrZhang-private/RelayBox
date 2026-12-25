@@ -383,8 +383,8 @@ export function SettingsLogsPage({
             />
           </div>
 
-          <div className="md:col-span-2">
-            <label className="block text-xs text-slate-500 dark:text-slate-400 mb-1.5">
+          <div className="md:col-span-2 space-y-1.5">
+            <label className="block text-xs text-slate-500 dark:text-slate-400">
               延迟探测目标 URL
             </label>
             <input
@@ -393,6 +393,26 @@ export function SettingsLogsPage({
               onChange={(e) => onUpdateSettings({ ...settings, probeUrl: e.target.value })}
               className="w-full px-3 py-2 text-xs font-mono rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-[#0B0F17] text-slate-900 dark:text-slate-100"
             />
+            <div className="flex flex-wrap items-center gap-2 text-[11px] text-slate-500 dark:text-slate-400">
+              {[
+                { label: 'Cloudflare HTTPS', url: 'https://cp.cloudflare.com/generate_204' },
+                { label: 'Cloudflare HTTP（更快）', url: 'http://cp.cloudflare.com/generate_204' },
+                { label: 'Google 204', url: 'http://www.gstatic.com/generate_204' },
+              ].map((preset) => (
+                <button
+                  key={preset.url}
+                  type="button"
+                  onClick={() => onUpdateSettings({ ...settings, probeUrl: preset.url })}
+                  className={`hover:text-blue-600 dark:hover:text-blue-400 underline-offset-2 hover:underline ${
+                    settings.probeUrl === preset.url
+                      ? 'text-blue-600 dark:text-blue-400 font-medium'
+                      : ''
+                  }`}
+                >
+                  {preset.label}
+                </button>
+              ))}
+            </div>
           </div>
 
           <div>
@@ -731,11 +751,24 @@ export function SettingsLogsPage({
                     {entry.component}
                   </span>
                   <span className="text-slate-800 dark:text-slate-200">{entry.message}</span>
+                  {entry.detail && (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        void navigator.clipboard?.writeText(
+                          `[${entry.timestamp}] ${entry.message}\n${entry.detail}`,
+                        )
+                      }
+                      className="ml-auto text-[11px] text-slate-400 hover:text-blue-600 dark:hover:text-blue-400 shrink-0"
+                    >
+                      复制
+                    </button>
+                  )}
                 </div>
                 {entry.detail && (
-                  <div className="pl-16 font-mono text-[11px] text-slate-500 dark:text-slate-500">
+                  <pre className="pl-4 sm:pl-16 font-mono text-[11px] leading-relaxed text-slate-500 dark:text-slate-400 whitespace-pre-wrap break-all">
                     {entry.detail}
-                  </div>
+                  </pre>
                 )}
               </div>
             ))

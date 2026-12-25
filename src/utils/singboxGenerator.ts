@@ -35,6 +35,16 @@ function buildNodeOutbound(
     base.connect_timeout = `${minTimeoutMs}ms`;
   }
 
+  const safeAlpn =
+    node.alpn && node.alpn.length > 0
+      ? node.transport === 'ws' || node.transport === 'httpupgrade'
+        ? node.alpn.filter((a) => {
+            const lower = a.toLowerCase();
+            return lower !== 'h2' && lower !== 'h3';
+          })
+        : node.alpn
+      : undefined;
+
   switch (node.protocol) {
     case 'vless':
       base.uuid = node.uuidOrKey;
@@ -46,7 +56,7 @@ function buildNodeOutbound(
           enabled: true,
           server_name: node.sni || node.server,
           ...(node.allowInsecure ? { insecure: true } : {}),
-          ...(node.alpn && node.alpn.length > 0 ? { alpn: node.alpn } : {}),
+          ...(safeAlpn && safeAlpn.length > 0 ? { alpn: safeAlpn } : {}),
           ...(node.encryption === 'reality' || node.fingerprint
             ? {
                 utls: {
@@ -74,7 +84,7 @@ function buildNodeOutbound(
           enabled: true,
           server_name: node.sni || node.server,
           ...(node.allowInsecure ? { insecure: true } : {}),
-          ...(node.alpn && node.alpn.length > 0 ? { alpn: node.alpn } : {}),
+          ...(safeAlpn && safeAlpn.length > 0 ? { alpn: safeAlpn } : {}),
           ...(node.fingerprint
             ? {
                 utls: {
@@ -136,7 +146,7 @@ function buildNodeOutbound(
           enabled: true,
           server_name: node.sni || node.server,
           ...(node.allowInsecure ? { insecure: true } : {}),
-          ...(node.alpn && node.alpn.length > 0 ? { alpn: node.alpn } : {}),
+          ...(safeAlpn && safeAlpn.length > 0 ? { alpn: safeAlpn } : {}),
         };
       }
       break;
@@ -738,7 +748,10 @@ function validateNodeForProbe(node: ProxyNode): string | null {
  * Uses pure ASCII tags (p0, p1, ...), no inbounds, and no cache_file so it never conflicts
  * with the user's running proxy instance.
  */
-export function generateProbeSingboxConfig(nodes: ProxyNode[]): ProbeConfigResult {
+export function generateProbeSingboxConfig(
+  nodes: ProxyNode[],
+  options?: { autoDetectInterface?: boolean },
+): ProbeConfigResult {
   const outbounds: Array<Record<string, unknown>> = [];
   const targets: Array<{ nodeId: string; tag: string }> = [];
   const skipped: Array<{ nodeId: string; error: string }> = [];
@@ -774,7 +787,7 @@ export function generateProbeSingboxConfig(nodes: ProxyNode[]): ProbeConfigResul
     outbounds,
     route: {
       final: 'direct',
-      auto_detect_interface: true,
+      ...(options?.autoDetectInterface ? { auto_detect_interface: true } : {}),
     },
     experimental: {
       clash_api: {
