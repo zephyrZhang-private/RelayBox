@@ -343,23 +343,37 @@ export function TopologyView({
                 </span>
               </div>
 
-              <div className="flex-1 min-w-0 rounded-xl bg-white dark:bg-[#121824] border border-slate-200/90 dark:border-white/[0.08] p-4 shadow-xs dark:shadow-[inset_0_1px_0_rgba(255,255,255,0.04)]">
-                <div className="flex items-center justify-between text-xs text-slate-500 dark:text-slate-400 mb-2.5">
-                  <span>目标网络</span>
-                  <span className="flex h-6 w-6 items-center justify-center rounded-md bg-emerald-500/10 text-emerald-600 dark:text-emerald-400">
-                    <Globe className="w-3.5 h-3.5" />
-                  </span>
-                </div>
-                <div className="text-[13.5px] font-semibold text-slate-900 dark:text-slate-100 truncate">
-                  互联网出口
-                </div>
-                <div className="mt-1 font-mono text-[11px] tabular-nums text-slate-600 dark:text-slate-300">
-                  {chainHealthy ? `总 RTT ${cumulativeMs} ms` : connected ? '路由受阻' : '待连接'}
-                </div>
-                <div className="mt-3 pt-2.5 border-t border-slate-100 dark:border-white/[0.06] text-[11px] text-slate-500 dark:text-slate-400 truncate">
-                  {hopViews.length} 级 detour 转发
-                </div>
-              </div>
+              {(() => {
+                const exitView = hopViews[hopViews.length - 1];
+                const exitNode = exitView?.activeNode;
+                return (
+                  <div className="flex-1 min-w-0 rounded-xl bg-white dark:bg-[#121824] border border-slate-200/90 dark:border-white/[0.08] p-4 shadow-xs dark:shadow-[inset_0_1px_0_rgba(255,255,255,0.04)]">
+                    <div className="flex items-center justify-between text-xs text-slate-500 dark:text-slate-400 mb-2.5">
+                      <span>出口节点</span>
+                      <span className="flex h-6 w-6 items-center justify-center rounded-md bg-emerald-500/10 text-emerald-600 dark:text-emerald-400">
+                        <Globe className="w-3.5 h-3.5" />
+                      </span>
+                    </div>
+                    <div
+                      className="text-[13.5px] font-semibold text-slate-900 dark:text-slate-100 truncate"
+                      title={exitNode ? exitNode.name : undefined}
+                    >
+                      {exitNode ? exitNode.name : '互联网出口'}
+                    </div>
+                    <div
+                      className="mt-1 font-mono text-[11px] tabular-nums text-slate-600 dark:text-slate-300 truncate"
+                      title={exitNode ? `${exitNode.server}:${exitNode.port}` : undefined}
+                    >
+                      {exitNode ? `${exitNode.server}:${exitNode.port}` : chainHealthy ? `总 RTT ${cumulativeMs} ms` : '待连接'}
+                    </div>
+                    <div className="mt-3 pt-2.5 border-t border-slate-100 dark:border-white/[0.06] text-[11px] text-slate-500 dark:text-slate-400 truncate">
+                      {exitNode
+                        ? `${PROTOCOL_LABELS[exitNode.protocol]} · ${hopViews.length} 跳出口`
+                        : `${hopViews.length} 级 detour 转发`}
+                    </div>
+                  </div>
+                );
+              })()}
             </div>
           </div>
         </div>

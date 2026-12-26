@@ -70,6 +70,12 @@ export interface ProxyNode {
   simulatedFault?: boolean;
   /** Last real probe failure reason (cleared on success) */
   lastError?: string;
+  /** Distinguish real sing-box protocol delay vs TCP handshake diagnostic */
+  lastProbeKind?: 'protocol' | 'tcp';
+  /** Last single-node real download speed test results */
+  speedMbps?: number | null;
+  speedMBs?: number | null;
+  speedTestedAt?: string;
   /** True for built-in placeholder nodes that cannot be connected to */
   isDemo?: boolean;
 }

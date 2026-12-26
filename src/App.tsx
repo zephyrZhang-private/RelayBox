@@ -15,7 +15,11 @@ import {
 import { nowTimeStr } from './utils/format';
 import { isDemoChain, isDemoNode, isDemoSubscription } from './utils/demoDetect';
 import { pruneAndAutoPopulatePool, resolveRelayPool } from './utils/relayPool';
-import { generateProbeSingboxConfig, generateSingboxConfig } from './utils/singboxGenerator';
+import {
+  generateProbeSingboxConfig,
+  generateSingleNodeSpeedConfig,
+  generateSingboxConfig,
+} from './utils/singboxGenerator';
 import { parseSubscriptionPayload } from './utils/parser';
 import { fetchSubscriptionWithHeaders } from './utils/subscriptionFetch';
 import { Sidebar } from './components/Sidebar';
@@ -261,6 +265,8 @@ export default function App() {
   const [connected, setConnected] = useState(false);
   const [connecting, setConnecting] = useState(false);
   const [probingAll, setProbingAll] = useState(false);
+  const [probingTcpAll, setProbingTcpAll] = useState(false);
+  const [speedTestingNodeId, setSpeedTestingNodeId] = useState<string | null>(null);
   const [syncingSubId, setSyncingSubId] = useState<string | null>(null);
 
   const [nodes, setNodes] = useState<ProxyNode[]>(initial.nodes);
@@ -864,6 +870,7 @@ export default function App() {
                   consecutiveFailures: 0,
                   simulatedFault: false,
                   lastError: undefined,
+                  lastProbeKind: usedFallback ? 'tcp' : 'protocol',
                   lastCheckedAt: nowTimeStr(),
                 }
               : n,
@@ -1094,6 +1101,7 @@ export default function App() {
             consecutiveFailures: 0,
             simulatedFault: false,
             lastError: undefined,
+            lastProbeKind: usedFallback ? 'tcp' : 'protocol',
             lastCheckedAt: checkedAt,
           });
         } else {
@@ -1169,6 +1177,236 @@ export default function App() {
     triggerFailoverCheck,
   ]);
 
+  const handleRetryFailed = useCallback(async () => {
+    const failed = nodesRef.current.filter((n) => n.status === 'offline' && !n.simulatedFault);
+    if (failed.length === 0) {
+      notify('当前没有需要重试的失败节点');
+      return;
+    }
+    const invoke = getTauriInvoke();
+    if (!invoke) {
+      notify('网页版无法直接探测真实节点延迟，请在桌面端重试');
+      return;
+    }
+    setProbingAll(true);
+    const failedIds = new Set(failed.map((n) => n.id));
+    setNodes((prev) =>
+      prev.map((n) => (failedIds.has(n.id) ? { ...n, status: 'probing' as const } : n)),
+    );
+    try {
+      const { results, coreStderr, usedFallback, fatalError } = await runProtocolDelayProbe(
+        failed,
+        10000,
+        2,
+      );
+      if (fatalError) {
+        setNodes((prev) =>
+          prev.map((n) => (failedIds.has(n.id) ? { ...n, status: 'offline' as const } : n)),
+        );
+        pushLog('warn', 'chain::probe', '重试失败节点启动失败', fatalError);
+        notify(`重试失败：${fatalError.slice(0, 60)}`);
+        return;
+      }
+      let recovered = 0;
+      let stillFailed = 0;
+      const checkedAt = nowTimeStr();
+      const patches = new Map<string, Partial<ProxyNode>>();
+      const errLines: string[] = [];
+      failed.forEach((node) => {
+        const item = results.get(node.id);
+        if (!item) return;
+        if (item.ok && item.latency_ms !== null) {
+          recovered += 1;
+          patches.set(node.id, {
+            latencyMs: item.latency_ms,
+            status: item.latency_ms > 800 ? 'degraded' : 'online',
+            lossPercent: 0,
+            consecutiveFailures: 0,
+            lastError: undefined,
+            lastProbeKind: usedFallback ? 'tcp' : 'protocol',
+            lastCheckedAt: checkedAt,
+          });
+        } else {
+          stillFailed += 1;
+          const errText = item.error || '连接超时或不可达';
+          if (errLines.length < 15) {
+            errLines.push(`${node.name} [${node.protocol}]：${errText}`);
+          }
+          patches.set(node.id, {
+            latencyMs: null,
+            status: 'offline',
+            lossPercent: 100,
+            consecutiveFailures: (node.consecutiveFailures || 0) + 1,
+            lastError: errText,
+            lastCheckedAt: checkedAt,
+          });
+        }
+      });
+      setNodes((prev) => prev.map((n) => (patches.has(n.id) ? { ...n, ...patches.get(n.id)! } : n)));
+      if (stillFailed > 0 && coreStderr.length > 0) {
+        errLines.push('', '内核诊断日志（sing-box）：', ...coreStderr);
+      }
+      pushLog(
+        recovered > 0 ? 'info' : 'warn',
+        'chain::probe',
+        `低并发重试完成：恢复 ${recovered} 个，仍不可用 ${stillFailed} 个`,
+        errLines.length > 0 ? errLines.join('\n') : undefined,
+      );
+      notify(`重试完成：恢复 ${recovered} 个，仍不可用 ${stillFailed} 个`);
+    } finally {
+      setProbingAll(false);
+    }
+  }, [notify, pushLog, runProtocolDelayProbe]);
+
+  const handleProbeTcpAll = useCallback(async () => {
+    const snapshot = nodesRef.current;
+    if (snapshot.length === 0) {
+      notify('暂无节点');
+      return;
+    }
+    const invoke = getTauriInvoke();
+    if (!invoke) {
+      notify('网页版无法执行 TCP 端口诊断，请在桌面端使用');
+      return;
+    }
+    const tcpTargets = snapshot.filter((n) => !isUdpOnlyProtocol(n.protocol));
+    const skippedUdp = snapshot.length - tcpTargets.length;
+    if (tcpTargets.length === 0) {
+      notify('当前全部为 UDP/QUIC 节点，无法使用 TCP 握手诊断，请使用「批量延迟测试」');
+      return;
+    }
+
+    setProbingTcpAll(true);
+    const targetIds = new Set(tcpTargets.map((n) => n.id));
+    setNodes((prev) =>
+      prev.map((n) => (targetIds.has(n.id) ? { ...n, status: 'probing' as const } : n)),
+    );
+    try {
+      let okCount = 0;
+      let failCount = 0;
+      let cursor = 0;
+      const checkedAt = nowTimeStr();
+      const patches = new Map<string, Partial<ProxyNode>>();
+      const worker = async () => {
+        while (cursor < tcpTargets.length) {
+          const node = tcpTargets[cursor++];
+          try {
+            const rtt = await invoke<number>('probe_node_tcp', {
+              server: node.server,
+              port: node.port,
+              timeoutMs: 3500,
+            });
+            okCount += 1;
+            patches.set(node.id, {
+              latencyMs: rtt,
+              status: rtt > 250 ? 'degraded' : 'online',
+              lossPercent: 0,
+              lastError: undefined,
+              lastProbeKind: 'tcp',
+              lastCheckedAt: checkedAt,
+            });
+          } catch (e) {
+            failCount += 1;
+            patches.set(node.id, {
+              latencyMs: null,
+              status: 'offline',
+              lossPercent: 100,
+              lastError: `TCP 握手失败：${e instanceof Error ? e.message : String(e)}`,
+              lastProbeKind: 'tcp',
+              lastCheckedAt: checkedAt,
+            });
+          }
+        }
+      };
+      await Promise.all(Array.from({ length: Math.min(6, tcpTargets.length) }, () => worker()));
+      setNodes((prev) => prev.map((n) => (patches.has(n.id) ? { ...n, ...patches.get(n.id)! } : n)));
+      pushLog(
+        'info',
+        'chain::probe',
+        `TCP 握手诊断完成：${okCount} 个端口可达，${failCount} 个不可达${skippedUdp > 0 ? `（跳过 ${skippedUdp} 个 UDP/QUIC 节点）` : ''}`,
+      );
+      notify(
+        `TCP 诊断：${okCount} 可达，${failCount} 不可达${skippedUdp > 0 ? `（UDP 跳过 ${skippedUdp}）` : ''}`,
+      );
+    } finally {
+      setProbingTcpAll(false);
+    }
+  }, [notify, pushLog]);
+
+  const handleSpeedTestNode = useCallback(
+    async (nodeId: string) => {
+      if (speedTestingNodeId) return;
+      const target = nodesRef.current.find((n) => n.id === nodeId);
+      if (!target) return;
+      const invoke = getTauriInvoke();
+      if (!invoke) {
+        notify('网页版无法执行单节点真实下载测速，请在桌面端使用');
+        return;
+      }
+
+      const speedCfg = generateSingleNodeSpeedConfig(target, {
+        autoDetectInterface: settings.tunEnabled,
+      });
+      if (speedCfg.error || !speedCfg.configJson) {
+        notify(`无法测速：${speedCfg.error || '节点参数不完整'}`);
+        return;
+      }
+
+      setSpeedTestingNodeId(nodeId);
+      try {
+        const res = await invoke<{
+          ok: boolean;
+          bytes_downloaded: number;
+          duration_ms: number;
+          speed_mbps: number;
+          speed_mbs: number;
+          latency_ms: number;
+          target_url: string;
+        }>('test_node_speed', {
+          configJson: speedCfg.configJson,
+          maxBytes: 8_000_000,
+          timeoutSecs: 12,
+        });
+        const testedAt = nowTimeStr();
+        setNodes((prev) =>
+          prev.map((n) =>
+            n.id === nodeId
+              ? {
+                  ...n,
+                  speedMbps: res.speed_mbps,
+                  speedMBs: res.speed_mbs,
+                  speedTestedAt: testedAt,
+                  latencyMs: n.latencyMs ?? res.latency_ms,
+                  lastProbeKind: n.latencyMs == null ? 'protocol' : n.lastProbeKind,
+                  status: n.status === 'offline' ? 'online' : n.status,
+                  consecutiveFailures: 0,
+                  lossPercent: 0,
+                  lastError: undefined,
+                }
+              : n,
+          ),
+        );
+        pushLog(
+          'info',
+          'node::speed',
+          `节点「${target.name}」下载测速：${res.speed_mbps.toFixed(2)} Mbps（${res.speed_mbs.toFixed(2)} MB/s）`,
+          `${(res.bytes_downloaded / (1024 * 1024)).toFixed(2)} MB / ${(res.duration_ms / 1000).toFixed(2)}s · TTFB ${res.latency_ms} ms`,
+        );
+        notify(`${target.name}：${res.speed_mbps.toFixed(1)} Mbps（${res.speed_mbs.toFixed(2)} MB/s）`);
+      } catch (err) {
+        const rawMsg = err instanceof Error ? err.message : String(err);
+        const msg = isUnknownTauriCommand(err)
+          ? '当前桌面端版本较旧，请重新打包以启用单节点真实下载测速'
+          : rawMsg;
+        pushLog('warn', 'node::speed', `节点「${target.name}」下载测速失败`, msg);
+        notify(`测速失败：${msg.slice(0, 60)}`);
+      } finally {
+        setSpeedTestingNodeId(null);
+      }
+    },
+    [speedTestingNodeId, settings.tunEnabled, pushLog, notify],
+  );
+
   const handleScreenPool = useCallback(
     async (silent = false) => {
       if (screeningPoolRef.current) return;
@@ -1225,6 +1463,7 @@ export default function App() {
               consecutiveFailures: 0,
               simulatedFault: false,
               lastError: undefined,
+              lastProbeKind: usedFallback ? 'tcp' : 'protocol',
               lastCheckedAt: screenedAt,
             });
           } else {
@@ -1776,6 +2015,7 @@ export default function App() {
                 setActiveChainSpeedResult(null);
               }}
               nodes={nodes}
+              relayPool={relayPool}
               settings={settings}
               connected={connected}
               testingChain={testingActiveChain}
@@ -1787,6 +2027,7 @@ export default function App() {
               onManualSwitchHopBackup={handleManualSwitchHopBackup}
               onNavigateConfig={() => setSection('config')}
               onNavigateBuilder={() => setSection('chains')}
+              onNavigatePool={() => setSection('pool')}
               onNavigateNodes={() => setSection('nodes')}
               onNavigateGuide={() => setSection('guide')}
             />
@@ -1796,10 +2037,19 @@ export default function App() {
             <NodesPage
               nodes={nodes}
               subscriptions={subscriptions}
+              probeUrl={settings.probeUrl}
+              onChangeProbeUrl={(url) =>
+                setSettings((prev) => ({ ...prev, probeUrl: url }))
+              }
               probingAll={probingAll}
+              probingTcpAll={probingTcpAll}
+              speedTestingNodeId={speedTestingNodeId}
               syncingSubId={syncingSubId}
               onProbeAll={handleProbeAll}
+              onProbeTcpAll={() => void handleProbeTcpAll()}
+              onRetryFailed={() => void handleRetryFailed()}
               onProbeNode={handleProbeNode}
+              onSpeedTestNode={(nodeId) => void handleSpeedTestNode(nodeId)}
               onToggleFault={handleToggleFault}
               onImportSubscription={handleImportSubscription}
               onUpdateSubscription={handleUpdateSubscription}

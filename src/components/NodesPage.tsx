@@ -1,5 +1,6 @@
 import { useMemo, useRef, useState } from 'react';
 import {
+  Activity,
   Download,
   Gauge,
   Pencil,
@@ -38,10 +39,17 @@ import { HelpTip } from './HelpTip';
 interface NodesPageProps {
   nodes: ProxyNode[];
   subscriptions: SubscriptionSource[];
+  probeUrl: string;
+  onChangeProbeUrl: (url: string) => void;
   probingAll: boolean;
+  probingTcpAll: boolean;
+  speedTestingNodeId: string | null;
   syncingSubId: string | null;
   onProbeAll: () => void;
+  onProbeTcpAll: () => void;
+  onRetryFailed: () => void;
   onProbeNode: (nodeId: string) => void;
+  onSpeedTestNode: (nodeId: string) => void;
   onToggleFault: (nodeId: string) => void;
   onImportSubscription: (sub: SubscriptionSource, newNodes: ProxyNode[]) => void;
   onUpdateSubscription: (sub: SubscriptionSource) => void;
@@ -57,10 +65,17 @@ interface NodesPageProps {
 export function NodesPage({
   nodes,
   subscriptions,
+  probeUrl,
+  onChangeProbeUrl,
   probingAll,
+  probingTcpAll,
+  speedTestingNodeId,
   syncingSubId,
   onProbeAll,
+  onProbeTcpAll,
+  onRetryFailed,
   onProbeNode,
+  onSpeedTestNode,
   onToggleFault,
   onImportSubscription,
   onUpdateSubscription,
@@ -126,6 +141,10 @@ export function NodesPage({
     [nodes],
   );
   const subNodesCount = nodes.length - customNodesCount;
+  const failedNodesCount = useMemo(
+    () => nodes.filter((n) => n.status === 'offline' && !n.simulatedFault).length,
+    [nodes],
+  );
   const subNameMap = useMemo(
     () => new Map(subscriptions.map((s) => [s.id, s.name])),
     [subscriptions],
@@ -720,21 +739,64 @@ export function NodesPage({
             </select>
           </div>
 
-          <div className="inline-flex items-center gap-1.5">
-            <button
-              type="button"
-              onClick={onProbeAll}
-              disabled={probingAll}
-              className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-medium rounded-lg border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-60 whitespace-nowrap"
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            <select
+              value={probeUrl}
+              onChange={(e) => onChangeProbeUrl(e.target.value)}
+              title="选择延迟探测地址"
+              className="px-2.5 py-1.5 text-xs rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-[#0B0F17] text-slate-700 dark:text-slate-200"
             >
-              <Gauge className={`w-3.5 h-3.5 ${probingAll ? 'animate-spin' : ''}`} />
-              <span>{probingAll ? '延迟测试中...' : '批量延迟测试'}</span>
-            </button>
-            <HelpTip
-              align="right"
-              side="bottom"
-              text="通过独立临时 sing-box 内核按各节点真实协议（含 Hysteria2 / TUIC / WireGuard 等 UDP 协议）并发测试延迟，不会中断当前连接。"
-            />
+              <option value="http://cp.cloudflare.com/generate_204">Cloudflare HTTP（快）</option>
+              <option value="https://cp.cloudflare.com/generate_204">Cloudflare HTTPS</option>
+              <option value="http://www.gstatic.com/generate_204">Gstatic HTTP</option>
+              <option value="https://www.google.com/generate_204">Google HTTPS</option>
+            </select>
+
+            <div className="inline-flex items-center gap-1">
+              <button
+                type="button"
+                onClick={onProbeTcpAll}
+                disabled={probingTcpAll || probingAll}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-60 whitespace-nowrap"
+              >
+                <Activity className={`w-3.5 h-3.5 ${probingTcpAll ? 'animate-pulse' : ''}`} />
+                <span>{probingTcpAll ? 'TCP 测试中...' : 'TCP 诊断'}</span>
+              </button>
+              <HelpTip
+                align="right"
+                side="bottom"
+                text="仅测试服务器端口 TCP 握手，用来快速区分「服务器挂了」和「协议/UDP/TLS 异常」。结果会标为 TCP 前缀，不冒充真实协议延迟。"
+              />
+            </div>
+
+            {failedNodesCount > 0 && (
+              <button
+                type="button"
+                onClick={onRetryFailed}
+                disabled={probingAll || probingTcpAll}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg border border-amber-500/35 text-amber-700 dark:text-amber-300 hover:bg-amber-500/10 disabled:opacity-60 whitespace-nowrap"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${probingAll ? 'animate-spin' : ''}`} />
+                <span>重试失败 ({failedNodesCount})</span>
+              </button>
+            )}
+
+            <div className="inline-flex items-center gap-1.5">
+              <button
+                type="button"
+                onClick={onProbeAll}
+                disabled={probingAll || probingTcpAll}
+                className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-medium rounded-lg bg-blue-600 hover:bg-blue-500 text-white disabled:opacity-60 whitespace-nowrap"
+              >
+                <Activity className={`w-3.5 h-3.5 ${probingAll ? 'animate-pulse' : ''}`} />
+                <span>{probingAll ? '延迟测试中...' : '批量延迟测试'}</span>
+              </button>
+              <HelpTip
+                align="right"
+                side="bottom"
+                text="通过独立临时 sing-box 内核按各节点真实协议（含 Hysteria2 / TUIC / WireGuard 等 UDP 协议）并发测试延迟，不会中断当前连接。"
+              />
+            </div>
           </div>
         </div>
 
@@ -826,26 +888,43 @@ export function NodesPage({
                                   : 'text-red-600 dark:text-red-400'
                         }`}
                       >
-                        <span className="inline-flex items-center justify-end gap-1.5">
-                          <span>
-                            {node.status === 'probing'
-                              ? '测试中...'
-                              : unprobed
-                                ? '待实测'
-                                : node.simulatedFault
-                                  ? '已标记故障'
-                                  : formatLatency(node.latencyMs)}
+                        <div className="inline-flex flex-col items-end gap-0.5">
+                          <span className="inline-flex items-center justify-end gap-1.5">
+                            <span>
+                              {node.status === 'probing'
+                                ? '测试中...'
+                                : unprobed
+                                  ? '待实测'
+                                  : node.simulatedFault
+                                    ? '已标记故障'
+                                    : `${node.lastProbeKind === 'tcp' ? 'TCP ' : ''}${formatLatency(node.latencyMs)}`}
+                            </span>
+                            {node.status === 'offline' &&
+                              !node.simulatedFault &&
+                              node.lastError && (
+                                <HelpTip
+                                  variant="warn"
+                                  align="right"
+                                  text={`失败原因：${node.lastError}`}
+                                />
+                              )}
                           </span>
-                          {node.status === 'offline' &&
-                            !node.simulatedFault &&
-                            node.lastError && (
-                              <HelpTip
-                                variant="warn"
-                                align="right"
-                                text={`失败原因：${node.lastError}`}
-                              />
-                            )}
-                        </span>
+                          {speedTestingNodeId === node.id ? (
+                            <span className="text-[10.5px] text-blue-600 dark:text-blue-400">
+                              下载测速中...
+                            </span>
+                          ) : typeof node.speedMbps === 'number' && node.speedMbps > 0 ? (
+                            <span
+                              className="text-[10.5px] text-blue-600 dark:text-blue-400"
+                              title={node.speedTestedAt ? `测速时间：${node.speedTestedAt}` : undefined}
+                            >
+                              {node.speedMbps.toFixed(1)} Mbps
+                              {typeof node.speedMBs === 'number'
+                                ? ` (${node.speedMBs.toFixed(2)} MB/s)`
+                                : ''}
+                            </span>
+                          ) : null}
+                        </div>
                       </td>
                       <td className="py-2.5 text-right whitespace-nowrap">
                         <div className="inline-flex items-center gap-1">
@@ -853,10 +932,19 @@ export function NodesPage({
                             type="button"
                             onClick={() => onProbeNode(node.id)}
                             disabled={node.status === 'probing'}
-                            title="协议延迟测试"
+                            title="协议延迟测试（ms）"
                             className="p-1.5 rounded text-slate-500 hover:text-blue-600 dark:hover:text-blue-400 disabled:opacity-50"
                           >
-                            <Gauge className={`w-3.5 h-3.5 ${node.status === 'probing' ? 'animate-spin' : ''}`} />
+                            <Activity className={`w-3.5 h-3.5 ${node.status === 'probing' ? 'animate-pulse' : ''}`} />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => onSpeedTestNode(node.id)}
+                            disabled={Boolean(speedTestingNodeId)}
+                            title="单节点真实下载测速（Mbps / MB/s）"
+                            className="p-1.5 rounded text-slate-500 hover:text-blue-600 dark:hover:text-blue-400 disabled:opacity-50"
+                          >
+                            <Gauge className={`w-3.5 h-3.5 ${speedTestingNodeId === node.id ? 'animate-pulse text-blue-600 dark:text-blue-400' : ''}`} />
                           </button>
                           <button
                             type="button"

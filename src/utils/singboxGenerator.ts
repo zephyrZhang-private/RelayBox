@@ -15,10 +15,11 @@ function buildNodeOutbound(
   tagOverride?: string,
   connectTimeoutMs?: number,
 ): Record<string, unknown> {
+  const cleanServer = (node.server || '').replace(/^\[|\]$/g, '').trim();
   const base: Record<string, unknown> = {
     type: node.protocol,
     tag: tagOverride || node.tag,
-    server: node.server,
+    server: cleanServer,
     server_port: node.port,
   };
 
@@ -26,13 +27,16 @@ function buildNodeOutbound(
     base.detour = detourTag;
   }
 
+  // TUIC manages QUIC handshake timeouts internally; avoid placing connect_timeout on it.
   // Never use sub-second timeouts: real 2-hop TLS handshakes take ~0.7–1.2s+ and spike under load.
-  const minTimeoutMs = detourTag ? 10000 : 5000;
-  if (connectTimeoutMs && connectTimeoutMs > 0) {
-    const safeMs = Math.max(minTimeoutMs, Math.min(15000, Math.round(connectTimeoutMs)));
-    base.connect_timeout = `${safeMs}ms`;
-  } else {
-    base.connect_timeout = `${minTimeoutMs}ms`;
+  if (node.protocol !== 'tuic') {
+    const minTimeoutMs = detourTag ? 10000 : 5000;
+    if (connectTimeoutMs && connectTimeoutMs > 0) {
+      const safeMs = Math.max(minTimeoutMs, Math.min(15000, Math.round(connectTimeoutMs)));
+      base.connect_timeout = `${safeMs}ms`;
+    } else {
+      base.connect_timeout = `${minTimeoutMs}ms`;
+    }
   }
 
   const safeAlpn =
@@ -54,7 +58,7 @@ function buildNodeOutbound(
       if (node.encryption !== 'none') {
         base.tls = {
           enabled: true,
-          server_name: node.sni || node.server,
+          server_name: node.sni || cleanServer,
           ...(node.allowInsecure ? { insecure: true } : {}),
           ...(safeAlpn && safeAlpn.length > 0 ? { alpn: safeAlpn } : {}),
           ...(node.encryption === 'reality' || node.fingerprint
@@ -82,7 +86,7 @@ function buildNodeOutbound(
       if (node.encryption !== 'none') {
         base.tls = {
           enabled: true,
-          server_name: node.sni || node.server,
+          server_name: node.sni || cleanServer,
           ...(node.allowInsecure ? { insecure: true } : {}),
           ...(safeAlpn && safeAlpn.length > 0 ? { alpn: safeAlpn } : {}),
           ...(node.fingerprint
@@ -103,8 +107,13 @@ function buildNodeOutbound(
     case 'hysteria2':
       base.password = node.uuidOrKey;
       if (node.serverPorts && node.serverPorts.length > 0) {
-        delete base.server_port;
-        base.server_ports = node.serverPorts;
+        const isOnlySingleMatchingPort =
+          node.serverPorts.length === 1 &&
+          node.serverPorts[0] === `${node.port}:${node.port}`;
+        if (!isOnlySingleMatchingPort) {
+          delete base.server_port;
+          base.server_ports = node.serverPorts;
+        }
       }
       if (node.obfsType) {
         base.obfs = {
@@ -114,7 +123,7 @@ function buildNodeOutbound(
       }
       base.tls = {
         enabled: true,
-        server_name: node.sni || node.server,
+        server_name: node.sni || cleanServer,
         ...(node.disableSni ? { disable_sni: true } : {}),
         ...(node.allowInsecure ? { insecure: true } : {}),
         alpn: node.alpn && node.alpn.length > 0 ? node.alpn : ['h3'],
@@ -132,7 +141,7 @@ function buildNodeOutbound(
       }
       base.tls = {
         enabled: true,
-        server_name: node.sni || node.server,
+        server_name: node.sni || cleanServer,
         ...(node.disableSni ? { disable_sni: true } : {}),
         ...(node.allowInsecure ? { insecure: true } : {}),
         alpn: node.alpn && node.alpn.length > 0 ? node.alpn : ['h3'],
@@ -152,7 +161,7 @@ function buildNodeOutbound(
       if (node.encryption !== 'none') {
         base.tls = {
           enabled: true,
-          server_name: node.sni || node.server,
+          server_name: node.sni || cleanServer,
           ...(node.allowInsecure ? { insecure: true } : {}),
           ...(safeAlpn && safeAlpn.length > 0 ? { alpn: safeAlpn } : {}),
         };
@@ -175,7 +184,7 @@ function buildNodeOutbound(
       if (node.encryption === 'tls13') {
         base.tls = {
           enabled: true,
-          server_name: node.sni || node.server,
+          server_name: node.sni || cleanServer,
           ...(node.allowInsecure ? { insecure: true } : {}),
         };
       }
@@ -549,8 +558,9 @@ export function generateSingboxConfig(
     });
 
   const isIpLiteral = (host: string): boolean => {
-    const clean = host.replace(/^\[|\]$/g, '');
-    return /^\d{1,3}(\.\d{1,3}){3}$/.test(clean) || clean.includes(':');
+    const clean = host.replace(/^\[|\]$/g, '').trim();
+    if (!clean || clean.includes('/') || clean.includes(' ')) return false;
+    return /^\d{1,3}(\.\d{1,3}){3}$/.test(clean) || /^[0-9a-fA-F:]+$/.test(clean) && clean.includes(':');
   };
   const proxyServerDomains = Array.from(
     new Set(
@@ -634,15 +644,15 @@ export function generateSingboxConfig(
   const dnsAddressNeedsResolver = (addr: string): boolean => {
     const trimmed = addr.trim();
     if (!trimmed || trimmed === 'local' || trimmed === 'dhcp://auto') return false;
-    if (isIpLiteral(trimmed)) return false;
-    try {
-      if (trimmed.includes('://')) {
+    if (trimmed.includes('://')) {
+      try {
         const u = new URL(trimmed);
         return Boolean(u.hostname && !isIpLiteral(u.hostname));
+      } catch {
+        return false;
       }
-    } catch {
-      return false;
     }
+    if (isIpLiteral(trimmed)) return false;
     const hostPart = trimmed.split(':')[0];
     return Boolean(hostPart && !isIpLiteral(hostPart));
   };
@@ -811,6 +821,52 @@ export function generateProbeSingboxConfig(
     targets,
     skipped,
   };
+}
+
+/**
+ * Generates an isolated single-node sing-box config with a temporary mixed inbound on 127.0.0.1:0
+ * (replaced with a free port by the Rust backend) for real download speed testing without affecting
+ * the user's running proxy connection.
+ */
+export function generateSingleNodeSpeedConfig(
+  node: ProxyNode,
+  options?: { autoDetectInterface?: boolean },
+): { configJson: string; error?: string } {
+  const err = validateNodeForProbe(node);
+  if (err) {
+    return { configJson: '', error: err };
+  }
+  const outbound = buildNodeOutbound(node, undefined, false, false, 'target', 8000);
+  const config = {
+    log: {
+      level: 'debug',
+      timestamp: false,
+    },
+    dns: {
+      servers: [
+        {
+          tag: 'dns-local',
+          address: 'local',
+        },
+      ],
+      final: 'dns-local',
+      strategy: 'prefer_ipv4',
+    },
+    inbounds: [
+      {
+        type: 'mixed',
+        tag: 'speed-in',
+        listen: '127.0.0.1',
+        listen_port: 0,
+      },
+    ],
+    outbounds: [outbound, { type: 'direct', tag: 'direct' }],
+    route: {
+      final: 'target',
+      ...(options?.autoDetectInterface ? { auto_detect_interface: true } : {}),
+    },
+  };
+  return { configJson: JSON.stringify(config) };
 }
 
 export function generateRustTemplates(

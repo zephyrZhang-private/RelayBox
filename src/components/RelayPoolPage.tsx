@@ -301,6 +301,100 @@ export function RelayPoolPage({
         </div>
       </section>
 
+      {/* Currently active nodes snapshot */}
+      <section className="surface-panel p-5 space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-1.5">
+            <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+              当前生效节点
+            </h3>
+            <HelpTip
+              align="left"
+              text="以下节点是当前实际写入 sing-box 内核参与转发的候选节点（按健康状态与延迟自动排序）。"
+            />
+          </div>
+          {(resolved.entry.usedFallback || resolved.exit.usedFallback) && (
+            <span className="text-[11px] text-amber-600 dark:text-amber-400">
+              部分池已启用兜底保留全部已选节点
+            </span>
+          )}
+        </div>
+
+        <div className="grid grid-cols-1 xl:grid-cols-2 gap-4 text-xs">
+          <div className="rounded-lg border border-slate-200/70 dark:border-white/[0.06] bg-slate-50/50 dark:bg-white/[0.02] p-3.5 space-y-2">
+            <div className="flex items-center justify-between text-[11px]">
+              <span className="font-medium text-blue-600 dark:text-blue-400">
+                前置池生效节点（入口）
+              </span>
+              <span className="font-mono text-slate-500 dark:text-slate-400">
+                {resolved.entry.activeNodes.length} / {resolved.entry.selectedNodes.length}
+              </span>
+            </div>
+            {resolved.entry.activeNodes.length === 0 ? (
+              <div className="text-[11px] text-slate-400">暂未选择前置节点</div>
+            ) : (
+              <div className="divide-y divide-slate-200/60 dark:divide-white/[0.05] max-h-[180px] overflow-y-auto pr-1">
+                {resolved.entry.activeNodes.map((n, idx) => (
+                  <div key={n.id} className="py-1.5 flex items-center justify-between gap-2 min-w-0">
+                    <div className="min-w-0">
+                      <div className="flex items-center gap-1.5 min-w-0">
+                        <span className="font-mono text-[10px] text-slate-400 shrink-0">
+                          #{idx + 1}
+                        </span>
+                        <span className="font-medium text-slate-900 dark:text-slate-100 truncate">
+                          {n.name}
+                        </span>
+                      </div>
+                      <div className="text-[10.5px] font-mono text-slate-400 truncate pl-5">
+                        {PROTOCOL_LABELS[n.protocol]} · {n.server}:{n.port}
+                      </div>
+                    </div>
+                    <div className="shrink-0">{renderStatus(n)}</div>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+
+          <div className="rounded-lg border border-slate-200/70 dark:border-white/[0.06] bg-slate-50/50 dark:bg-white/[0.02] p-3.5 space-y-2">
+            <div className="flex items-center justify-between text-[11px]">
+              <span className="font-medium text-emerald-600 dark:text-emerald-400">
+                落地池生效节点（出口）
+              </span>
+              <span className="font-mono text-slate-500 dark:text-slate-400">
+                {resolved.exit.activeNodes.length} / {resolved.exit.selectedNodes.length}
+              </span>
+            </div>
+            {resolved.exit.activeNodes.length === 0 ? (
+              <div className="text-[11px] text-slate-400">
+                暂未选择出口节点（流量将直接由前置池出站）
+              </div>
+            ) : (
+              <div className="divide-y divide-slate-200/60 dark:divide-white/[0.05] max-h-[180px] overflow-y-auto pr-1">
+                {resolved.exit.activeNodes.map((n, idx) => (
+                  <div key={n.id} className="py-1.5 flex items-center justify-between gap-2 min-w-0">
+                    <div className="min-w-0">
+                      <div className="flex items-center gap-1.5 min-w-0">
+                        <span className="font-mono text-[10px] text-slate-400 shrink-0">
+                          #{idx + 1}
+                        </span>
+                        <span className="font-medium text-slate-900 dark:text-slate-100 truncate">
+                          {n.name}
+                        </span>
+                      </div>
+                      <div className="text-[10.5px] font-mono text-slate-400 truncate pl-5">
+                        {PROTOCOL_LABELS[n.protocol]} · {n.server}:{n.port}
+                      </div>
+                    </div>
+                    <div className="shrink-0">{renderStatus(n)}</div>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        </div>
+      </section>
+
       {/* Two side-by-side pools */}
       <div className="grid grid-cols-1 xl:grid-cols-2 gap-5 items-start">
         {renderPoolCard({

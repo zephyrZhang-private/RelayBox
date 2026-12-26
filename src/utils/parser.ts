@@ -74,6 +74,10 @@ function normalizeUdpRelayMode(raw?: string | null): 'native' | 'quic' | undefin
   return undefined;
 }
 
+function stripIpv6Brackets(host: string): string {
+  return host.replace(/^\[|\]$/g, '').trim();
+}
+
 function parseBoolParam(val: string | null | undefined): boolean {
   if (!val) return false;
   const s = val.trim().toLowerCase();
@@ -116,18 +120,19 @@ function parseSingleUri(raw: string, subscriptionId?: string): ProxyNode | null 
         parseBoolParam(params.get('skip-cert-verify'));
       const { region, code } = guessRegion(name);
 
+      const host = stripIpv6Brackets(url.hostname);
       return {
         id: `node-${crypto.randomUUID().slice(0, 8)}`,
-        tag: makeTag('vless', url.hostname, Number(url.port) || 443),
+        tag: makeTag('vless', host, Number(url.port) || 443),
         name,
         region,
         countryCode: code,
         protocol: 'vless',
-        server: url.hostname,
+        server: host,
         port: Number(url.port) || 443,
         transport,
         encryption,
-        sni: sniParam || wsHost || (encryption !== 'none' ? url.hostname : undefined),
+        sni: sniParam || wsHost || (encryption !== 'none' ? host : undefined),
         fingerprint:
           (params.get('fp') as ProxyNode['fingerprint']) ||
           (encryption === 'reality' ? 'chrome' : undefined),
@@ -169,18 +174,19 @@ function parseSingleUri(raw: string, subscriptionId?: string): ProxyNode | null 
         parseBoolParam(params.get('allow_insecure')) ||
         parseBoolParam(params.get('insecure')) ||
         parseBoolParam(params.get('skip-cert-verify'));
+      const host = stripIpv6Brackets(url.hostname);
       return {
         id: `node-${crypto.randomUUID().slice(0, 8)}`,
-        tag: makeTag('trojan', url.hostname, Number(url.port) || 443),
+        tag: makeTag('trojan', host, Number(url.port) || 443),
         name,
         region,
         countryCode: code,
         protocol: 'trojan',
-        server: url.hostname,
+        server: host,
         port: Number(url.port) || 443,
         transport: normalizeTransport(params.get('type')),
         encryption: params.get('security') === 'none' ? 'none' : 'tls13',
-        sni: sniParam || wsHost || url.hostname,
+        sni: sniParam || wsHost || host,
         fingerprint: (params.get('fp') as ProxyNode['fingerprint']) || undefined,
         alpn: alpnParam ? alpnParam.split(',').map((s) => s.trim()).filter(Boolean) : undefined,
         wsPath: params.get('path') || undefined,
@@ -220,14 +226,15 @@ function parseSingleUri(raw: string, subscriptionId?: string): ProxyNode | null 
       const obfsType = params.get('obfs') || undefined;
       const obfsPassword = params.get('obfs-password') || undefined;
       const serverPorts = normalizeServerPorts(params.get('mport') || undefined);
+      const host = stripIpv6Brackets(url.hostname);
       return {
         id: `node-${crypto.randomUUID().slice(0, 8)}`,
-        tag: makeTag('hy2', url.hostname, Number(url.port) || 443),
+        tag: makeTag('hy2', host, Number(url.port) || 443),
         name,
         region,
         countryCode: code,
         protocol: 'hysteria2',
-        server: url.hostname,
+        server: host,
         port: Number(url.port) || 443,
         transport: 'quic',
         encryption: 'tls13',
@@ -235,7 +242,7 @@ function parseSingleUri(raw: string, subscriptionId?: string): ProxyNode | null 
           params.get('sni') ||
           params.get('peer') ||
           params.get('servername') ||
-          url.hostname,
+          host,
         alpn: params.get('alpn')
           ? params.get('alpn')!.split(',').map((s) => s.trim()).filter(Boolean)
           : ['h3'],
@@ -353,12 +360,13 @@ function parseSingleUri(raw: string, subscriptionId?: string): ProxyNode | null 
       const jsonStr = safeBase64Decode(line.slice(8));
       if (!jsonStr) return null;
       const obj = JSON.parse(jsonStr) as Record<string, string | number | boolean>;
-      const server = String(obj.add || '');
+      const server = stripIpv6Brackets(String(obj.add || ''));
       if (!server) return null;
       const port = Number(obj.port) || 443;
       const name = String(obj.ps || `VMess ${server}`);
       const { region, code } = guessRegion(name);
-      const tlsEnabled = String(obj.tls || '').toLowerCase() === 'tls';
+      const tlsVal = String(obj.tls ?? '').trim().toLowerCase();
+      const tlsEnabled = tlsVal === 'tls' || tlsVal === 'true' || tlsVal === '1';
       const transport = normalizeTransport(String(obj.net || 'tcp'));
       const alpnStr = obj.alpn ? String(obj.alpn) : '';
       return {
@@ -403,14 +411,23 @@ function parseSingleUri(raw: string, subscriptionId?: string): ProxyNode | null 
       const url = new URL(line);
       const name = safeDecodeUriComponent(url.hash.slice(1) || `TUIC ${url.hostname}`);
       const { region, code } = guessRegion(name);
+      const host = stripIpv6Brackets(url.hostname);
+      const rawUser = safeDecodeUriComponent(url.username);
+      let tuicUuid = rawUser;
+      let tuicPassword = safeDecodeUriComponent(url.password);
+      if (!tuicPassword && rawUser.includes(':')) {
+        const idx = rawUser.indexOf(':');
+        tuicUuid = rawUser.slice(0, idx);
+        tuicPassword = rawUser.slice(idx + 1);
+      }
       return {
         id: `node-${crypto.randomUUID().slice(0, 8)}`,
-        tag: makeTag('tuic', url.hostname, Number(url.port) || 443),
+        tag: makeTag('tuic', host, Number(url.port) || 443),
         name,
         region,
         countryCode: code,
         protocol: 'tuic',
-        server: url.hostname,
+        server: host,
         port: Number(url.port) || 443,
         transport: 'quic',
         encryption: 'tls13',
@@ -418,7 +435,7 @@ function parseSingleUri(raw: string, subscriptionId?: string): ProxyNode | null 
           url.searchParams.get('sni') ||
           url.searchParams.get('peer') ||
           url.searchParams.get('servername') ||
-          url.hostname,
+          host,
         alpn: url.searchParams.get('alpn')
           ? url.searchParams.get('alpn')!.split(',').map((s) => s.trim()).filter(Boolean)
           : ['h3'],
@@ -445,8 +462,8 @@ function parseSingleUri(raw: string, subscriptionId?: string): ProxyNode | null 
           parseBoolParam(url.searchParams.get('reduce_rtt')) ||
           parseBoolParam(url.searchParams.get('reduce-rtt')) ||
           undefined,
-        uuidOrKey: safeDecodeUriComponent(url.username),
-        password: safeDecodeUriComponent(url.password),
+        uuidOrKey: tuicUuid,
+        password: tuicPassword,
         muxEnabled: false,
         udpSupported: true,
         latencyMs: null,
@@ -743,7 +760,7 @@ function parseClashYamlProxies(yaml: string, subscriptionId?: string): ProxyNode
               )
             ? (rawType as ProtocolType)
             : null;
-    const server = current.server;
+    const server = current.server ? stripIpv6Brackets(current.server) : '';
     const port = Number(current.port) || 443;
     if (mappedType && server) {
       const name = current.name || `${mappedType}-${server}`;
@@ -766,7 +783,7 @@ function parseClashYamlProxies(yaml: string, subscriptionId?: string): ProxyNode
         mappedType !== 'tuic' &&
         mappedType !== 'trojan' &&
         (mappedType === 'vmess' || mappedType === 'vless'
-          ? !tlsExplicitTrue && !publicKey && !current.reality
+          ? !tlsExplicitTrue && !publicKey && !parseBoolParam(current.reality)
           : current.tls === 'false');
       const encryption: EncryptionLayer =
         mappedType === 'wireguard'
@@ -775,7 +792,7 @@ function parseClashYamlProxies(yaml: string, subscriptionId?: string): ProxyNode
             ? method && method.includes('2022')
               ? 'ss2022_aes_256'
               : 'chacha20_poly1305'
-            : publicKey || current.reality
+            : publicKey || parseBoolParam(current.reality)
               ? 'reality'
               : tlsDisabled
                 ? 'none'
@@ -1109,7 +1126,7 @@ export function parseSubscriptionPayload(
           region,
           countryCode: code,
           protocol: type,
-          server: String(ob.server),
+          server: stripIpv6Brackets(String(ob.server)),
           port: Number(ob.server_port) || 443,
           transport: normalizeTransport(transType),
           encryption,

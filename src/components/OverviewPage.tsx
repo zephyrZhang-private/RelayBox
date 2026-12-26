@@ -1,12 +1,14 @@
 import { useState } from 'react';
-import { ArrowRight, ArrowRightLeft, Gauge, Plus, RefreshCw } from 'lucide-react';
-import { ClientSettings, ProxyChain, ProxyNode } from '../types/proxy';
+import { ArrowRight, ArrowRightLeft, Gauge, Globe, Plus, RefreshCw } from 'lucide-react';
+import { ClientSettings, ProxyChain, ProxyNode, RelayPoolConfig } from '../types/proxy';
 import {
   ENCRYPTION_LABELS,
+  PROTOCOL_LABELS,
   ROLE_LABELS,
   formatLatency,
 } from '../utils/format';
 import { isUnprobedNode } from '../utils/demoDetect';
+import { resolveRelayPool } from '../utils/relayPool';
 import { HelpTip } from './HelpTip';
 import { TopologyView } from './TopologyView';
 
@@ -34,6 +36,7 @@ interface OverviewPageProps {
   activeChain: ProxyChain | null;
   onSelectChain: (chainId: string) => void;
   nodes: ProxyNode[];
+  relayPool: RelayPoolConfig;
   settings: ClientSettings;
   connected: boolean;
   testingChain: boolean;
@@ -45,6 +48,7 @@ interface OverviewPageProps {
   onManualSwitchHopBackup: (chainId: string, hopId: string, targetNodeId: string) => void;
   onNavigateConfig: () => void;
   onNavigateBuilder: () => void;
+  onNavigatePool: () => void;
   onNavigateNodes: () => void;
   onNavigateGuide: () => void;
 }
@@ -54,6 +58,7 @@ export function OverviewPage({
   activeChain,
   onSelectChain,
   nodes,
+  relayPool,
   settings,
   connected,
   testingChain,
@@ -65,6 +70,7 @@ export function OverviewPage({
   onManualSwitchHopBackup,
   onNavigateConfig,
   onNavigateBuilder,
+  onNavigatePool,
   onNavigateNodes,
   onNavigateGuide,
 }: OverviewPageProps) {
@@ -171,6 +177,43 @@ export function OverviewPage({
     };
   });
   const selectedRow = hopRows.find((r) => r.hop.id === selectedHopId) ?? hopRows[0] ?? null;
+  const resolvedPool = resolveRelayPool(relayPool, nodes);
+  const manualExitNode =
+    hopRows.length > 0 ? hopRows[hopRows.length - 1].activeNode ?? null : null;
+  const primaryPoolEntry = resolvedPool.entry.activeNodes[0] ?? null;
+  const primaryPoolExit = resolvedPool.exit.activeNodes[0] ?? null;
+  const currentExitNode = activeChain.useRelayPool
+    ? primaryPoolExit || primaryPoolEntry
+    : manualExitNode;
+  const localEntryText = settings.tunEnabled
+    ? settings.platform === 'macos'
+      ? 'TUN (utun)'
+      : 'TUN (WinTUN)'
+    : `127.0.0.1:${settings.mixedPort}`;
+
+  const renderPoolNodeLatency = (node: ProxyNode) => {
+    if (node.status === 'probing') {
+      return <span className="text-blue-600 dark:text-blue-400">测速中</span>;
+    }
+    if (node.simulatedFault || node.status === 'offline') {
+      return <span className="text-red-500">不可用</span>;
+    }
+    if (isUnprobedNode(node)) {
+      return <span className="text-slate-400">待实测</span>;
+    }
+    return (
+      <span
+        className={
+          node.status === 'degraded'
+            ? 'text-amber-600 dark:text-amber-400'
+            : 'text-emerald-600 dark:text-emerald-400'
+        }
+      >
+        {node.lastProbeKind === 'tcp' ? 'TCP ' : ''}
+        {formatLatency(node.latencyMs)}
+      </span>
+    );
+  };
 
   return (
     <div className="space-y-5">
@@ -263,27 +306,170 @@ export function OverviewPage({
         </div>
 
         {activeChain.useRelayPool ? (
-          <div className="rounded-xl bg-slate-50/90 dark:bg-[#0A0E16] border border-slate-200/80 dark:border-white/[0.06] px-5 py-7 flex flex-col sm:flex-row items-center justify-center gap-4 text-xs">
-            <div className="rounded-lg bg-white dark:bg-[#121824] border border-slate-200/90 dark:border-white/[0.08] px-4 py-3 text-center min-w-[140px]">
-              <div className="text-[11px] text-slate-500 dark:text-slate-400">本机入口</div>
-              <div className="mt-1 font-mono font-semibold text-slate-900 dark:text-slate-100">
-                127.0.0.1:{settings.mixedPort}
+          <div className="space-y-4">
+            <div className="rounded-xl bg-slate-50/90 dark:bg-[#0A0E16] border border-slate-200/80 dark:border-white/[0.06] px-4 py-5 grid grid-cols-1 lg:grid-cols-[1fr_auto_1.25fr_auto_1.25fr] items-stretch gap-3 text-xs">
+              <div className="rounded-lg bg-white dark:bg-[#121824] border border-slate-200/90 dark:border-white/[0.08] p-3.5 flex flex-col justify-between">
+                <div className="text-[11px] text-slate-500 dark:text-slate-400">本机入口</div>
+                <div className="mt-1 font-mono font-semibold text-slate-900 dark:text-slate-100 truncate">
+                  {localEntryText}
+                </div>
+                <div className="mt-2 text-[11px] text-slate-500 dark:text-slate-400">
+                  {connected ? (
+                    <span className="text-emerald-600 dark:text-emerald-400 font-medium">正在转发</span>
+                  ) : (
+                    '待连接'
+                  )}
+                </div>
+              </div>
+
+              <div className="flex items-center justify-center">
+                <ArrowRight className="w-4 h-4 text-blue-500 shrink-0 rotate-90 lg:rotate-0" />
+              </div>
+
+              <div className="rounded-lg bg-white dark:bg-[#121824] border border-blue-500/35 p-3.5 flex flex-col justify-between min-w-0">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[11px] text-blue-600 dark:text-blue-400 font-medium">
+                    前置跳板池（入口）
+                  </span>
+                  <span className="font-mono text-[10.5px] text-slate-500 dark:text-slate-400">
+                    {resolvedPool.entry.activeNodes.length}/{resolvedPool.entry.selectedNodes.length}
+                  </span>
+                </div>
+                <div className="mt-1 font-semibold text-slate-900 dark:text-slate-100 truncate">
+                  {primaryPoolEntry ? primaryPoolEntry.name : '未选择前置节点'}
+                </div>
+                <div className="mt-1 flex items-center justify-between gap-2 text-[11px] font-mono text-slate-500 dark:text-slate-400">
+                  <span className="truncate">
+                    {primaryPoolEntry
+                      ? `${PROTOCOL_LABELS[primaryPoolEntry.protocol]} · ${primaryPoolEntry.server}:${primaryPoolEntry.port}`
+                      : '点击下方管理跳板池'}
+                  </span>
+                  {primaryPoolEntry && (
+                    <span className="shrink-0">{renderPoolNodeLatency(primaryPoolEntry)}</span>
+                  )}
+                </div>
+              </div>
+
+              <div className="flex items-center justify-center">
+                <ArrowRight className="w-4 h-4 text-emerald-500 shrink-0 rotate-90 lg:rotate-0" />
+              </div>
+
+              <div className="rounded-lg bg-white dark:bg-[#121824] border border-emerald-500/40 p-3.5 flex flex-col justify-between min-w-0">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="inline-flex items-center gap-1 text-[11px] text-emerald-600 dark:text-emerald-400 font-medium">
+                    <Globe className="w-3 h-3" />
+                    <span>当前出口（落地池）</span>
+                  </span>
+                  <span className="font-mono text-[10.5px] text-slate-500 dark:text-slate-400">
+                    {resolvedPool.exit.activeNodes.length}/{resolvedPool.exit.selectedNodes.length}
+                  </span>
+                </div>
+                <div className="mt-1 font-semibold text-slate-900 dark:text-slate-100 truncate">
+                  {primaryPoolExit
+                    ? primaryPoolExit.name
+                    : primaryPoolEntry
+                      ? `${primaryPoolEntry.name}（单跳出口）`
+                      : '未选择出口节点'}
+                </div>
+                <div className="mt-1 flex items-center justify-between gap-2 text-[11px] font-mono text-slate-500 dark:text-slate-400">
+                  <span className="truncate">
+                    {currentExitNode
+                      ? `${PROTOCOL_LABELS[currentExitNode.protocol]} · ${currentExitNode.server}:${currentExitNode.port}`
+                      : '请前往跳板池勾选出口'}
+                  </span>
+                  {currentExitNode && (
+                    <span className="shrink-0">{renderPoolNodeLatency(currentExitNode)}</span>
+                  )}
+                </div>
               </div>
             </div>
-            <ArrowRight className="w-4 h-4 text-blue-500 shrink-0 rotate-90 sm:rotate-0" />
-            <div className="rounded-lg bg-white dark:bg-[#121824] border border-blue-500/40 px-4 py-3 text-center min-w-[180px]">
-              <div className="text-[11px] text-blue-600 dark:text-blue-400 font-medium">
-                动态跳板池已接管
+
+            {/* Active Relay Pool Nodes Overview */}
+            <div className="pt-3 border-t border-slate-200/80 dark:border-white/[0.06] space-y-3">
+              <div className="flex items-center justify-between gap-2">
+                <div className="text-xs font-medium text-slate-700 dark:text-slate-300 flex items-center gap-1.5">
+                  <span>跳板池当前生效节点</span>
+                  {(resolvedPool.entry.usedFallback || resolvedPool.exit.usedFallback) && (
+                    <span className="text-[11px] text-amber-600 dark:text-amber-400">
+                      （兜底模式）
+                    </span>
+                  )}
+                </div>
+                <button
+                  type="button"
+                  onClick={onNavigatePool}
+                  className="text-xs text-blue-600 dark:text-blue-400 hover:underline whitespace-nowrap"
+                >
+                  管理跳板池
+                </button>
               </div>
-              <div className="mt-1 text-slate-700 dark:text-slate-200">
-                {connected ? '正在自动择优转发' : '待连接'}
-              </div>
-            </div>
-            <ArrowRight className="w-4 h-4 text-emerald-500 shrink-0 rotate-90 sm:rotate-0" />
-            <div className="rounded-lg bg-white dark:bg-[#121824] border border-slate-200/90 dark:border-white/[0.08] px-4 py-3 text-center min-w-[140px]">
-              <div className="text-[11px] text-slate-500 dark:text-slate-400">目标网络</div>
-              <div className="mt-1 font-semibold text-slate-900 dark:text-slate-100">
-                互联网出口
+
+              <div className="grid grid-cols-1 lg:grid-cols-2 gap-3 text-xs">
+                <div className="rounded-lg border border-slate-200/70 dark:border-white/[0.06] bg-slate-50/50 dark:bg-white/[0.02] p-3 space-y-2">
+                  <div className="flex items-center justify-between text-[11px] text-slate-500 dark:text-slate-400">
+                    <span className="font-medium text-blue-600 dark:text-blue-400">前置池（入口）</span>
+                    <span className="font-mono">
+                      生效 {resolvedPool.entry.activeNodes.length} / 已选 {resolvedPool.entry.selectedNodes.length}
+                    </span>
+                  </div>
+                  {resolvedPool.entry.activeNodes.length === 0 ? (
+                    <div className="text-[11px] text-slate-400">暂未选择前置节点</div>
+                  ) : (
+                    <div className="divide-y divide-slate-200/50 dark:divide-white/[0.05] max-h-[164px] overflow-y-auto pr-1">
+                      {resolvedPool.entry.activeNodes.map((n, i) => (
+                        <div key={n.id} className="py-1.5 flex items-center justify-between gap-2 min-w-0">
+                          <div className="min-w-0 flex items-center gap-2">
+                            <span className="font-mono text-[10px] text-slate-400 shrink-0">
+                              #{i + 1}
+                            </span>
+                            <span className="truncate font-medium text-slate-800 dark:text-slate-200">
+                              {n.name}
+                            </span>
+                            <span className="font-mono text-[10px] text-slate-400 shrink-0">
+                              {PROTOCOL_LABELS[n.protocol]}
+                            </span>
+                          </div>
+                          <span className="font-mono text-[11px] tabular-nums shrink-0">
+                            {renderPoolNodeLatency(n)}
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+
+                <div className="rounded-lg border border-slate-200/70 dark:border-white/[0.06] bg-slate-50/50 dark:bg-white/[0.02] p-3 space-y-2">
+                  <div className="flex items-center justify-between text-[11px] text-slate-500 dark:text-slate-400">
+                    <span className="font-medium text-emerald-600 dark:text-emerald-400">落地池（出口）</span>
+                    <span className="font-mono">
+                      生效 {resolvedPool.exit.activeNodes.length} / 已选 {resolvedPool.exit.selectedNodes.length}
+                    </span>
+                  </div>
+                  {resolvedPool.exit.activeNodes.length === 0 ? (
+                    <div className="text-[11px] text-slate-400">暂未选择出口节点（将直接由前置池出站）</div>
+                  ) : (
+                    <div className="divide-y divide-slate-200/50 dark:divide-white/[0.05] max-h-[164px] overflow-y-auto pr-1">
+                      {resolvedPool.exit.activeNodes.map((n, i) => (
+                        <div key={n.id} className="py-1.5 flex items-center justify-between gap-2 min-w-0">
+                          <div className="min-w-0 flex items-center gap-2">
+                            <span className="font-mono text-[10px] text-slate-400 shrink-0">
+                              #{i + 1}
+                            </span>
+                            <span className="truncate font-medium text-slate-800 dark:text-slate-200">
+                              {n.name}
+                            </span>
+                            <span className="font-mono text-[10px] text-slate-400 shrink-0">
+                              {PROTOCOL_LABELS[n.protocol]}
+                            </span>
+                          </div>
+                          <span className="font-mono text-[11px] tabular-nums shrink-0">
+                            {renderPoolNodeLatency(n)}
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
               </div>
             </div>
           </div>
@@ -406,20 +592,40 @@ export function OverviewPage({
             )}
           </div>
         </div>
-        <div className="surface-panel p-4 space-y-1">
-          <div className="text-xs text-slate-500 dark:text-slate-400">当前分流模式</div>
-          <div className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+        <div className="surface-panel p-4 space-y-1 min-w-0">
+          <div className="text-xs text-slate-500 dark:text-slate-400 flex items-center gap-1.5">
+            <span>当前出口节点</span>
+            <HelpTip
+              text={
+                activeChain.useRelayPool
+                  ? '显示落地跳板池当前排在首位的生效出口节点（若未选落地池则由前置池直接出站）'
+                  : '显示当前链式路由最后一跳（出口）的节点名称与地址'
+              }
+            />
+          </div>
+          <div
+            className="text-sm font-semibold text-slate-900 dark:text-slate-100 truncate"
+            title={
+              currentExitNode
+                ? `${currentExitNode.name} (${currentExitNode.server}:${currentExitNode.port})`
+                : undefined
+            }
+          >
+            {currentExitNode ? currentExitNode.name : '未配置出口'}
+          </div>
+          {currentExitNode && (
+            <div className="text-[11px] font-mono text-slate-500 dark:text-slate-400 truncate">
+              {currentExitNode.server}:{currentExitNode.port}
+            </div>
+          )}
+        </div>
+        <div className="surface-panel p-4 space-y-1 min-w-0">
+          <div className="text-xs text-slate-500 dark:text-slate-400">分流与入口</div>
+          <div className="text-sm font-semibold text-slate-900 dark:text-slate-100 truncate">
             {routingModeLabel}
           </div>
-        </div>
-        <div className="surface-panel p-4 space-y-1">
-          <div className="text-xs text-slate-500 dark:text-slate-400">本机入口</div>
-          <div className="text-sm font-semibold font-mono text-slate-900 dark:text-slate-100">
-            {settings.tunEnabled
-              ? settings.platform === 'macos'
-                ? 'TUN (utun)'
-                : 'TUN (WinTUN)'
-              : `127.0.0.1:${settings.mixedPort}`}
+          <div className="text-[11px] font-mono text-slate-500 dark:text-slate-400 truncate">
+            {localEntryText}
           </div>
         </div>
       </div>

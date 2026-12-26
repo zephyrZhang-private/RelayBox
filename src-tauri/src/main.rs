@@ -1331,7 +1331,7 @@ async fn test_proxy_speed(
     let dl_started = Instant::now();
     let mut downloaded: u64 = 0;
     while downloaded < cap_bytes && dl_started.elapsed() < limit_dur {
-        match tokio::time::timeout(Duration::from_secs(4), resp.chunk()).await {
+        match tokio::time::timeout(Duration::from_secs(6), resp.chunk()).await {
             Ok(Ok(Some(chunk))) => {
                 downloaded += chunk.len() as u64;
             }
@@ -1359,6 +1359,137 @@ async fn test_proxy_speed(
         latency_ms,
         target_url: url,
     })
+}
+
+/// 启动独立的临时单节点 sing-box 实例执行真实下载测速（Mbps / MB/s），不会中断当前正在运行的代理连接。
+#[tauri::command]
+async fn test_node_speed(
+    config_json: String,
+    target_url: Option<String>,
+    max_bytes: Option<u64>,
+    timeout_secs: Option<u64>,
+    app: AppHandle,
+) -> Result<ProxySpeedResult, String> {
+    let binary = find_singbox_binary(&app)
+        .ok_or_else(|| format!("未检测到 {} 内核，无法执行单节点下载测速", singbox_filename()))?;
+    ensure_executable(&binary);
+
+    let data_dir = app
+        .path()
+        .app_data_dir()
+        .map_err(|e| format!("无法获取应用数据目录：{e}"))?;
+    std::fs::create_dir_all(&data_dir).map_err(|e| format!("无法创建应用数据目录：{e}"))?;
+
+    let local_port = pick_free_local_port()?;
+    let mut cfg: serde_json::Value = serde_json::from_str(&config_json)
+        .map_err(|e| format!("测速配置 JSON 无效：{e}"))?;
+    if let Some(inbounds) = cfg.get_mut("inbounds").and_then(|v| v.as_array_mut()) {
+        if let Some(first) = inbounds.get_mut(0).and_then(|v| v.as_object_mut()) {
+            first.insert(
+                "listen_port".to_string(),
+                serde_json::Value::Number(serde_json::Number::from(local_port)),
+            );
+        }
+    }
+
+    let seq = PROBE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let temp_path = data_dir.join(format!("speed.temp.{seq}.json"));
+    let final_json = serde_json::to_string(&cfg)
+        .map_err(|e| format!("序列化测速配置失败：{e}"))?;
+    tokio::fs::write(&temp_path, final_json)
+        .await
+        .map_err(|e| format!("写入临时测速配置失败：{e}"))?;
+
+    let mut cmd = Command::new(&binary);
+    cmd.current_dir(&data_dir)
+        .args(["run", "-c"])
+        .arg(&temp_path)
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    #[cfg(target_os = "windows")]
+    cmd.creation_flags(CREATE_NO_WINDOW);
+
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => {
+            let _ = tokio::fs::remove_file(&temp_path).await;
+            return Err(format!("无法启动临时测速内核：{e}"));
+        }
+    };
+
+    let stderr_lines = Arc::new(RwLock::new(VecDeque::<String>::with_capacity(120)));
+    let stderr_writer = stderr_lines.clone();
+    if let Some(stderr) = child.stderr.take() {
+        tokio::spawn(async move {
+            let mut reader = BufReader::new(stderr).lines();
+            while let Ok(Some(line)) = reader.next_line().await {
+                let clean = strip_ansi_codes(&line);
+                if clean.trim().is_empty() {
+                    continue;
+                }
+                let mut guard = stderr_writer.write().await;
+                if guard.len() >= 120 {
+                    guard.pop_front();
+                }
+                guard.push_back(clean);
+            }
+        });
+    }
+
+    let result: Result<ProxySpeedResult, String> = async {
+        let mut ready = false;
+        let listen_addr = format!("127.0.0.1:{local_port}");
+        for _ in 0..35 {
+            if let Ok(Some(status)) = child.try_wait() {
+                tokio::time::sleep(Duration::from_millis(80)).await;
+                let detail = join_stderr_lines(&*stderr_lines.read().await).trim().to_string();
+                return Err(if detail.is_empty() {
+                    format!("临时测速内核异常退出（状态码 {status}）")
+                } else {
+                    format!("临时测速内核启动失败：{detail}")
+                });
+            }
+            if let Ok(Ok(stream)) =
+                tokio::time::timeout(Duration::from_millis(200), TcpStream::connect(&listen_addr))
+                    .await
+            {
+                drop(stream);
+                ready = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        if !ready {
+            let detail = join_stderr_lines(&*stderr_lines.read().await).trim().to_string();
+            return Err(if detail.is_empty() {
+                "临时测速内核启动超时".into()
+            } else {
+                format!("临时测速内核启动超时：{detail}")
+            });
+        }
+
+        let speed_res = test_proxy_speed(local_port, target_url, max_bytes, timeout_secs).await;
+        if let Err(err) = speed_res {
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            let diag = {
+                let lines = stderr_lines.read().await;
+                summarize_probe_stderr(&lines)
+            };
+            if diag.is_empty() {
+                return Err(err);
+            }
+            let tail = diag[diag.len().saturating_sub(4)..].join("\n");
+            return Err(format!("{err}\n{tail}"));
+        }
+        speed_res
+    }
+    .await;
+
+    let _ = child.kill().await;
+    let _ = child.wait().await;
+    let _ = tokio::fs::remove_file(&temp_path).await;
+    result
 }
 
 fn kill_pid_sync(pid: u32) {
@@ -1453,6 +1584,7 @@ fn main() {
             get_core_logs,
             test_proxy_port,
             test_proxy_speed,
+            test_node_speed,
             probe_nodes_delay,
             apply_chain_config,
             disconnect_core,
